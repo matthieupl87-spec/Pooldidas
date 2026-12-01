@@ -61,24 +61,6 @@ pub fn hash_by_name(name: &str) -> Option<u32> {
         .map(|&(_, hash)| hash)
 }
 
-/// F4 menu `spawn.*` items backed by live-verified 1.0.2.1 vehicle hashes.
-/// Unlisted `spawn.*` items (bike/boat/heli/plane) fall back to the title's own vehicle cheats.
-pub const PRESETS: &[(&str, &str, u32)] = &[
-    ("spawn.sports", "Banshee", 0xC1E9_08D2),
-    ("spawn.super", "Thrax", 0x3E3D_1F59),
-    ("spawn.muscle", "Cypher", 0x68A5_D1EF),
-    ("spawn.suv", "Feroci", 0x3A19_6CEA),
-    ("spawn.offroad", "Sultan", 0x39DA_2754),
-];
-
-/// Returns `(label, joaat_hash)` for a `spawn.*` menu item ID backed by this spawner.
-pub fn preset(id: &str) -> Option<(&'static str, u32)> {
-    PRESETS
-        .iter()
-        .find(|&&(item_id, _, _)| item_id == id)
-        .map(|&(_, label, hash)| (label, hash))
-}
-
 /// Returns `(label, hash)` for the `index`th entry of [`KNOWN_VEHICLES`] (used by `spawn.model`).
 pub fn model_at(index: usize) -> Option<(&'static str, u32)> {
     KNOWN_VEHICLES.get(index).copied()
@@ -418,21 +400,17 @@ mod tests {
     }
 
     #[test]
-    fn presets_match_expected_menu_ids() {
+    fn spawn_menu_items_exist_in_menu_tree() {
         let pages = leonida_menu::tree::pages();
         let ids: Vec<&str> = pages
             .iter()
             .flat_map(|p| p.items.iter().map(|i| i.id))
             .collect();
-        for &(id, _, _) in PRESETS {
-            assert!(ids.contains(&id), "preset {id} not in menu tree");
-        }
         assert!(ids.contains(&"spawn.model"));
         assert!(ids.contains(&"spawn.selected"));
-        assert_eq!(preset("spawn.sports"), Some(("Banshee", 0xC1E9_08D2)));
-        assert_eq!(preset("spawn.super"), Some(("Thrax", 0x3E3D_1F59)));
-        assert_eq!(preset("spawn.bike"), None);
-        assert_eq!(preset("spawn.boat"), None);
+        assert_eq!(model_at(0), Some(("banshee", 0xC1E9_08D2)));
+        assert_eq!(model_at(1), Some(("thrax", 0x3E3D_1F59)));
+        assert_eq!(model_at(KNOWN_VEHICLES.len()), None);
     }
 
     #[test]

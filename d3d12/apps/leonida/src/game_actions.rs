@@ -1086,12 +1086,13 @@ fn available(id: &str) -> Option<Result<(), String>> {
         "spawn.model" | "spawn.selected" if crate::warp::supported_build(&game.sites, game.size) => {
             game.ready(&[Site::PlayerPed], true)
         }
-        id if crate::vehicle_spawn::preset(id).is_some()
-            && crate::warp::supported_build(&game.sites, game.size) =>
-        {
-            game.ready(&[Site::PlayerPed], true)
+        id if SPAWNS.contains(&id) => {
+            if crate::warp::supported_build(&game.sites, game.size) {
+                Err("Use Vehicle model + Spawn selected above; category presets are not mapped yet.".to_owned())
+            } else {
+                game.ready(CHEAT_SITES, true)
+            }
         }
-        id if SPAWNS.contains(&id) => game.ready(CHEAT_SITES, true),
         "teleport.waypoint" | "teleport.save" | "teleport.forward" | "teleport.vice"
             if crate::warp::supported_build(&game.sites, game.size) =>
         {
@@ -1169,16 +1170,6 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             let Some((label, hash)) = crate::vehicle_spawn::model_at(idx) else {
                 return Some(Err("No such vehicle model.".into()));
             };
-            asked(
-                Request::SpawnPreset { label, hash },
-                format!("Spawning {label} in front of the player."),
-            )
-        }
-        (id, _)
-            if crate::vehicle_spawn::preset(id).is_some()
-                && crate::warp::supported_build(&game.sites, game.size) =>
-        {
-            let (label, hash) = crate::vehicle_spawn::preset(id).unwrap();
             asked(
                 Request::SpawnPreset { label, hash },
                 format!("Spawning {label} in front of the player."),
