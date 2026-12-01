@@ -76,6 +76,14 @@ pub enum Request {
     God(bool),
     /// The player's ped set at a place by the title's own teleport: SET_ENTITY_COORDS on PLAYER_PED_ID's reference.
     Teleport { to: [f32; 3] },
+    /// Sky-Cam warp to the current map waypoint (`crate::warp`).
+    WarpWaypoint,
+    /// Sky-Cam warp to an explicit world position (`crate::warp`).
+    WarpSkyCam { to: [f32; 3] },
+    /// Instant forward hop via `CEntity::SetPosition` (`crate::warp`).
+    WarpForward(f32),
+    /// Streaming vehicle spawn for a verified model hash (`crate::vehicle_spawn`).
+    SpawnPreset { label: &'static str, hash: u32 },
     /// The player's ped set so many metres above (or below) its place in the world (GET_ENTITY_COORDS, then
     /// [`Request::Teleport`]).
     Lift(f32),
@@ -118,6 +126,8 @@ static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 /// death or a switch of character, is not invincible).
 static GOD: AtomicBool = AtomicBool::new(false);
 static GOD_AT: AtomicU64 = AtomicU64::new(0);
+/// Currently selected index in the F4 `Spawn vehicle` -> `Vehicle model` choice list.
+static SPAWN_MODEL_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Whether the natives that give the player's place in the world were found; that place, and the update it was read
 /// at (on the title's thread, every [`WORLD_EVERY`] updates: the menu's thread may not call a native).
 static WORLD_ON: AtomicBool = AtomicBool::new(false);
@@ -592,13 +602,26 @@ impl Game {
                 if !valid_time(hour, minute, second) {
                     return Err(format!("{hour}:{minute}:{second} is not a time of day"));
                 }
-                let Some(set) = self.at(Site::ClockSet) else { return Err(missing.into()) };
+                let set_at = self.at(Site::ClockSet);
+                let time_at = self.at(Site::ClockTime);
+                if set_at.is_none() && time_at.is_none() {
+                    return Err(missing.into());
+                }
                 let before = self.clock();
-                let set: unsafe extern "win64" fn(i32, i32, i32) =
-                    // SAFETY: the address of the title's function, found by its pattern.
-                    unsafe { std::mem::transmute(set) };
-                // SAFETY: the title's own setter of the time of day, three numbers in range.
-                unsafe { set(hour, minute, second) };
+                if let Some(set) = set_at {
+                    let set: unsafe extern "win64" fn(i32, i32, i32) =
+                        // SAFETY: the address of the title's function, found by its pattern.
+                        unsafe { std::mem::transmute(set) };
+                    // SAFETY: the title's own setter of the time of day, three numbers in range.
+                    unsafe { set(hour, minute, second) };
+                }
+                // Also write the pattern-scanned clock `[hour, minute, second]` directly so the
+                // time updates reliably even if `ClockSet` is ignored.
+                if let Some(clk) = time_at {
+                    let _ = mem::write(clk, &(hour as u32).to_le_bytes());
+                    let _ = mem::write(clk + 4, &(minute as u32).to_le_bytes());
+                    let _ = mem::write(clk + 8, &(second as u32).to_le_bytes());
+                }
                 Ok(format!("time {before:?} -> {:?}", self.clock()))
             }
             Request::Hour(hour) => {
@@ -700,6 +723,25 @@ impl Game {
                     to[2],
                     self.position()
                 ))
+            }
+            Request::WarpWaypoint => {
+                // SAFETY: on the title's thread from the deferred call.
+                let (x, y) = unsafe { crate::warp::waypoint(self.base, self.size) }
+                    .ok_or("no map waypoint is set")?;
+                // SAFETY: on the title's thread.
+                unsafe { crate::warp::start_sky_cam(self.base, self.size, x, y, None) }
+            }
+            Request::WarpSkyCam { to } => {
+                // SAFETY: on the title's thread.
+                unsafe { crate::warp::start_sky_cam(self.base, self.size, to[0], to[1], Some(to[2])) }
+            }
+            Request::WarpForward(distance) => {
+                // SAFETY: on the title's thread.
+                unsafe { crate::warp::step_forward(self.base, self.size, distance) }
+            }
+            Request::SpawnPreset { label, hash } => {
+                // SAFETY: on the title's thread.
+                unsafe { crate::vehicle_spawn::start(self.base, self.size, label, hash) }
             }
             Request::Lift(by) => {
                 // SAFETY: forwarded from this function's contract.
@@ -886,6 +928,12 @@ impl Game {
                 let _ = unsafe { self.perform(&Request::Time { hour, minute, second }, frame) };
             }
         }
+        if let Some(line) = unsafe { crate::warp::tick(self.base, self.size) } {
+            log(&format!("update {frame}: {line}"));
+        }
+        if let Some(line) = unsafe { crate::vehicle_spawn::tick(self.base, self.size) } {
+            log(&format!("update {frame}: {line}"));
+        }
         let mut warp = WARP.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((to, left)) = *warp {
             let mut bytes = [0u8; 12];
@@ -915,6 +963,8 @@ fn work_waits(frame: u64) -> bool {
     asked
         || SAMPLE.load(Ordering::Relaxed)
         || WARP.try_lock().is_ok_and(|w| w.is_some())
+        || crate::warp::active()
+        || crate::vehicle_spawn::active()
         // What is kept up is looked at twice a second or so.
         || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
@@ -1033,7 +1083,27 @@ fn available(id: &str) -> Option<Result<(), String>> {
                 .then_some(())
                 .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
         }),
+        "spawn.model" | "spawn.selected" if crate::warp::supported_build(&game.sites, game.size) => {
+            game.ready(&[Site::PlayerPed], true)
+        }
+        id if crate::vehicle_spawn::preset(id).is_some()
+            && crate::warp::supported_build(&game.sites, game.size) =>
+        {
+            game.ready(&[Site::PlayerPed], true)
+        }
         id if SPAWNS.contains(&id) => game.ready(CHEAT_SITES, true),
+        "teleport.waypoint" | "teleport.save" | "teleport.forward" | "teleport.vice"
+            if crate::warp::supported_build(&game.sites, game.size) =>
+        {
+            game.ready(&[Site::PlayerPed], true)
+        }
+        "teleport.load" if crate::warp::supported_build(&game.sites, game.size) => {
+            game.ready(&[Site::PlayerPed], true).and_then(|()| {
+                crate::warp::saved_position()
+                    .map(|_| ())
+                    .ok_or_else(|| "Nothing saved yet: use Save position first.".to_owned())
+            })
+        }
         "player.wanted" | "player.clear_wanted" | "player.never_wanted" => game.ready(WANTED_SITES, true),
         "time.hour" | "time.forward" | "time.back" | "time.system" => game.ready(CLOCK_SITES, false),
         "time.paused" => game.ready(PAUSE_SITES, false),
@@ -1054,6 +1124,7 @@ fn value(id: &str) -> Option<Value> {
         }
         "player.never_wanted" => Value::Bool(NEVER_WANTED.load(Ordering::Relaxed)),
         "player.god" => Value::Bool(GOD.load(Ordering::Relaxed)),
+        "spawn.model" => Value::Index(SPAWN_MODEL_INDEX.load(Ordering::Relaxed)),
         "time.hour" => Value::Number(f64::from(game.clock().map_or(0, |(hour, _, _)| hour))),
         "time.paused" => {
             let paused = game.at(Site::ClockPaused).and_then(|at| mem::read_vec(at, 1));
@@ -1083,11 +1154,75 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             Request::Cheat(CHEAT_HEALTH),
             "Asked the title for its own health cheat.".into(),
         ),
+        ("spawn.model", Value::Index(idx))
+            if crate::warp::supported_build(&game.sites, game.size) =>
+        {
+            if let Some((label, _)) = crate::vehicle_spawn::model_at(idx) {
+                SPAWN_MODEL_INDEX.store(idx, Ordering::Relaxed);
+                Ok(Some(format!("Selected {label}. Choose Spawn selected to spawn it.")))
+            } else {
+                Err("No such vehicle model.".into())
+            }
+        }
+        ("spawn.selected", _) if crate::warp::supported_build(&game.sites, game.size) => {
+            let idx = SPAWN_MODEL_INDEX.load(Ordering::Relaxed);
+            let Some((label, hash)) = crate::vehicle_spawn::model_at(idx) else {
+                return Some(Err("No such vehicle model.".into()));
+            };
+            asked(
+                Request::SpawnPreset { label, hash },
+                format!("Spawning {label} in front of the player."),
+            )
+        }
+        (id, _)
+            if crate::vehicle_spawn::preset(id).is_some()
+                && crate::warp::supported_build(&game.sites, game.size) =>
+        {
+            let (label, hash) = crate::vehicle_spawn::preset(id).unwrap();
+            asked(
+                Request::SpawnPreset { label, hash },
+                format!("Spawning {label} in front of the player."),
+            )
+        }
         (id, _) if SPAWNS.contains(&id) => {
             let number = CHEAT_VEHICLES + SPAWNS.iter().position(|s| *s == id).unwrap_or(0) as u32;
             asked(
                 Request::Cheat(number),
                 format!("Asked the title for its vehicle cheat {number}. Which vehicle each of the nine holds is not known yet."),
+            )
+        }
+        ("teleport.waypoint", _) if crate::warp::supported_build(&game.sites, game.size) => asked(
+            Request::WarpWaypoint,
+            "Sky-Cam warp to map waypoint requested.".into(),
+        ),
+        ("teleport.save", _) if crate::warp::supported_build(&game.sites, game.size) => {
+            match game.ped().and_then(crate::warp::entity_position) {
+                Some(pos) => {
+                    crate::warp::save_position(pos);
+                    log(&format!("saved position ({:.2}, {:.2}, {:.2})", pos[0], pos[1], pos[2]));
+                    Ok(Some(format!("Saved ({:.1}, {:.1}, {:.1}).", pos[0], pos[1], pos[2])))
+                }
+                None => Err("Player position is not readable right now.".into()),
+            }
+        }
+        ("teleport.load", _) if crate::warp::supported_build(&game.sites, game.size) => {
+            match crate::warp::saved_position() {
+                Some(to) => asked(
+                    Request::WarpSkyCam { to },
+                    format!("Sky-Cam warp to saved position ({:.1}, {:.1}, {:.1}).", to[0], to[1], to[2]),
+                ),
+                None => Err("Nothing saved yet: use Save position first.".into()),
+            }
+        }
+        ("teleport.forward", _) if crate::warp::supported_build(&game.sites, game.size) => asked(
+            Request::WarpForward(10.0),
+            "Stepping 10 m forward.".into(),
+        ),
+        ("teleport.vice", _) if crate::warp::supported_build(&game.sites, game.size) => {
+            let to = crate::warp::vice_city_coords();
+            asked(
+                Request::WarpSkyCam { to },
+                format!("Sky-Cam warp to Vice City ({:.1}, {:.1}, {:.1}).", to[0], to[1], to[2]),
             )
         }
         ("player.wanted", Value::Number(level)) => {
