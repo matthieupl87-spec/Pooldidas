@@ -179,10 +179,11 @@ static TOGGLES: [Toggle; 13] = [
     Toggle { id: "world.no_police", natives: &[SET_CREATE_RANDOM_COPS], keep: Keep::OnChange, set: no_police },
 ];
 
-static ACTIONS: [Action; 5] = [
+static ACTIONS: [Action; 6] = [
     Action { id: "weapons.all", natives: &[PLAYER_PED_ID, VI_GIVE_ITEM_TO_PED_ASYNC], run: give_weapon_set },
     Action { id: "vehicle.repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FIXED], run: repair },
     Action { id: "vehicle.fix_tyres", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_TYRE_FIXED], run: fix_tyres },
+    Action { id: "vehicle.snapshot", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING], run: snapshot },
     Action { id: "vehicle.clean", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DIRT_LEVEL], run: clean },
     Action {
         id: "vehicle.flip",
@@ -468,6 +469,75 @@ unsafe fn clean(game: &Game) -> Result<String, String> {
         marks += usize::from(unsafe { game.on_vehicle(REMOVE_DECALS_FROM_VEHICLE, &[]) }.is_ok());
     }
     Ok(format!("the vehicle washed ({marks} of 2 mark removals given)"))
+}
+
+/// 1.0.2.1: the title's script reference (two slots) to entity resolver its vehicle commands call first.
+const FN_ENTITY_FROM_REF: usize = 0x00D3_5050;
+/// 1.0.2.1: two of the title's per-vehicle lookups by the entity's word at +0x9C, as its vehicle commands do.
+const FN_VEHICLE_LOOKUP_A: usize = 0x0505_6860;
+const FN_VEHICLE_LOOKUP_B: usize = 0x04E6_8150;
+/// How much of the vehicle is kept, and of each block one of its words points at.
+const SNAPSHOT_VEHICLE: usize = 0x3000;
+const SNAPSHOT_BLOCK: usize = 0x400;
+const SNAPSHOT_POINTERS: usize = 600;
+
+/// The current vehicle's memory to a file (`%TEMP%\leonida-actions\tuning-*.bin`): its own bytes, the two
+/// per-vehicle blocks its commands look up, and a block at each word of it that points into readable memory.
+/// Only read: for comparing a vehicle before and after a change at the game's garage.
+unsafe fn snapshot(game: &Game) -> Result<String, String> {
+    use crate::player::mem;
+    use std::io::Write as _;
+    if !crate::warp::supported_build(&game.sites, game.size) {
+        return Err("Not this build: the vehicle's memory places are known on 1.0.2.1 only.".into());
+    }
+    // SAFETY: forwarded from this function's contract.
+    let car = unsafe { game.vehicle_ref() }?;
+    // SAFETY: the title's own resolver, called as its vehicle commands call it: a pointer to the two slots.
+    let resolve: unsafe extern "win64" fn(*const [u64; 2]) -> usize =
+        unsafe { std::mem::transmute(game.base + FN_ENTITY_FROM_REF) };
+    let vehicle = unsafe { resolve(&car) };
+    if vehicle < 0x1_0000 {
+        return Err("the vehicle's entity was not found".into());
+    }
+    let mut chunks: Vec<(String, usize, Vec<u8>)> = Vec::new();
+    let own = mem::read_vec(vehicle, SNAPSHOT_VEHICLE).ok_or("the vehicle's memory could not be read")?;
+    if let Some(id) = mem::read_vec(vehicle + 0x9C, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) {
+        for (name, rva) in [("lookup_a", FN_VEHICLE_LOOKUP_A), ("lookup_b", FN_VEHICLE_LOOKUP_B)] {
+            // SAFETY: the title's lookups, with the word its vehicle commands give them.
+            let lookup: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(game.base + rva) };
+            let at = unsafe { lookup(id) };
+            if let Some(bytes) = (at >= 0x1_0000).then(|| mem::read_vec(at, SNAPSHOT_VEHICLE)).flatten() {
+                chunks.push((name.into(), at, bytes));
+            }
+        }
+    }
+    let mut pointers = 0;
+    for off in (0..own.len()).step_by(8) {
+        let word = u64::from_le_bytes(own[off..off + 8].try_into().unwrap_or_default()) as usize;
+        if pointers >= SNAPSHOT_POINTERS || !(0x1_0000..0x8000_0000_0000).contains(&word) || word % 8 != 0 {
+            continue;
+        }
+        if let Some(bytes) = mem::read_vec(word, SNAPSHOT_BLOCK) {
+            chunks.push((format!("p{off:04x}"), word, bytes));
+            pointers += 1;
+        }
+    }
+    chunks.insert(0, ("vehicle".into(), vehicle, own));
+    let dir = super::out_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let path = dir.join(format!("tuning-{stamp}.bin"));
+    let mut file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for (name, at, bytes) in &chunks {
+        let mut head = [0u8; 48];
+        head[..4].copy_from_slice(b"CHNK");
+        let n = name.as_bytes();
+        head[4..4 + n.len().min(32)].copy_from_slice(&n[..n.len().min(32)]);
+        head[36..44].copy_from_slice(&(*at as u64).to_le_bytes());
+        head[44..48].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        file.write_all(&head).and_then(|()| file.write_all(bytes)).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(format!("vehicle snapshot: {} blocks to {}", chunks.len(), path.display()))
 }
 
 unsafe fn fix_tyres(game: &Game) -> Result<String, String> {
