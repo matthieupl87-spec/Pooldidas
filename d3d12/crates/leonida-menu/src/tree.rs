@@ -264,8 +264,6 @@ pub fn pages() -> Vec<Page> {
         };
     }
     spawn.extend([
-            action("spawn.test_a", "Tuning test A", "Test: a Futo asked with the game's Monster Futo preset (first place)."),
-            action("spawn.test_b", "Tuning test B", "Test: a Futo asked with the game's Monster Futo preset (second place)."),
             Item::new(
                 "spawn.model",
                 "Vehicle model",
