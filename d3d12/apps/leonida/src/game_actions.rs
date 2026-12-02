@@ -131,6 +131,11 @@ static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 static GOD: AtomicBool = AtomicBool::new(false);
 static GOD_AT: AtomicU64 = AtomicU64::new(0);
 /// Currently selected index in the F4 `Spawn vehicle` -> `Vehicle model` choice list.
+/// The update a vehicle was asked of the title's spawn at: it places it high above the ground, so it is looked for
+/// and set on its wheels over the next updates ([`PLACE_EVERY`], given up after [`PLACE_FOR`]).
+static PLACE_SPAWN: Mutex<Option<u64>> = Mutex::new(None);
+const PLACE_EVERY: u64 = 10;
+const PLACE_FOR: u64 = 300;
 static SPAWN_MODEL_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Whether the natives that give the player's place in the world were found; that place, and the update it was read
 /// at (on the title's thread, every [`WORLD_EVERY`] updates: the menu's thread may not call a native).
@@ -220,6 +225,10 @@ const CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6D73_8559_B1B4_6693;
 /// the world's coordinates SET_ENTITY_COORDS takes: a place read at +0x70 and set through the native was elsewhere
 /// (run d195, the player in the bay far from the deck the numbers were read on).
 const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
+/// GET_CLOSEST_VEHICLE (Vector3 in two slots, float radius, Hash model, int flags) -> Vehicle (two slots).
+const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
+/// SET_VEHICLE_ON_GROUND_PROPERLY (Vehicle, BOOL, int, BOOL) -> BOOL.
+const SET_VEHICLE_ON_GROUND_PROPERLY: u64 = 0xFE1F_80AD_8D9C_CCDA;
 
 /// The most argument slots a native call passes.
 const NATIVE_SLOTS: usize = 32;
@@ -692,6 +701,12 @@ impl Game {
                     unsafe { std::mem::transmute(spawn) };
                 // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
                 unsafe { call(key) };
+                if [GET_CLOSEST_VEHICLE, SET_VEHICLE_ON_GROUND_PROPERLY, GET_ENTITY_COORDS]
+                    .iter()
+                    .all(|&hash| self.natives.find(hash).is_some())
+                {
+                    *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+                }
                 Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
             }
             Request::God(on) => {
@@ -788,6 +803,42 @@ impl Game {
         let out = unsafe { self.native(GET_ENTITY_COORDS, &[me[0], me[1], 1]) }.ok()?;
         let place = [out[0] as u32, (out[0] >> 32) as u32, out[1] as u32].map(f32::from_bits);
         place.iter().all(|c| c.is_finite() && c.abs() < 1.0e6).then_some(place)
+    }
+
+    /// The vehicle nearest the player (the one just spawned above them), set on its wheels on the ground below.
+    /// `None` while there is none near yet.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn place_spawned(&self) -> Result<Option<String>, String> {
+        // SAFETY: forwarded from this function's contract.
+        let here = unsafe { self.world_position() }.ok_or("no player place")?;
+        let [x, y, z] = here.map(f32::to_bits);
+        let at = [u64::from(x) | u64::from(y) << 32, u64::from(z)];
+        let radius = u64::from(80.0f32.to_bits());
+        // Any model; the flags the studio's earlier games take for "any vehicle", then none.
+        let mut car = [0u64; 4];
+        for flags in [70, 0] {
+            // SAFETY: as above; GET_CLOSEST_VEHICLE with its five slots.
+            car = unsafe { self.native(GET_CLOSEST_VEHICLE, &[at[0], at[1], radius, 0, flags]) }?;
+            if car[0] != 0 {
+                break;
+            }
+        }
+        if car[0] == 0 {
+            return Ok(None);
+        }
+        let place = |out: [u64; 4]| [out[0] as u32, (out[0] >> 32) as u32, out[1] as u32].map(f32::from_bits);
+        // SAFETY: as above; GET_ENTITY_COORDS with the vehicle's two slots and its flag.
+        let before = place(unsafe { self.native(GET_ENTITY_COORDS, &[car[0], car[1], 1]) }?);
+        // SAFETY: as above; SET_VEHICLE_ON_GROUND_PROPERLY with the vehicle's two slots, a BOOL, an int, a BOOL.
+        let set = unsafe { self.native(SET_VEHICLE_ON_GROUND_PROPERLY, &[car[0], car[1], 0, 0, 0]) }?;
+        // SAFETY: as above.
+        let after = place(unsafe { self.native(GET_ENTITY_COORDS, &[car[0], car[1], 1]) }?);
+        Ok(Some(format!(
+            "the spawned vehicle ({:#x} {:#x}) set on the ground (gave {}): from {before:?} to {after:?}, the player at {here:?}",
+            car[0], car[1], set[0] & 0xFF
+        )))
     }
 
     /// Calls the native with `hash` ([`call_native`]); its first four result slots.
@@ -948,6 +999,24 @@ impl Game {
         if let Some(line) = unsafe { crate::warp::tick(self.base, self.size) } {
             log(&format!("update {frame}: {line}"));
         }
+        let placing = *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = placing.filter(|&at| frame > at && (frame - at).is_multiple_of(PLACE_EVERY)) {
+            // SAFETY: forwarded from this function's contract.
+            let done = match unsafe { self.place_spawned() } {
+                Ok(Some(line)) => {
+                    log(&format!("update {frame}: {line}"));
+                    true
+                }
+                Ok(None) => frame >= at + PLACE_FOR,
+                Err(why) => {
+                    log(&format!("update {frame}: the spawned vehicle not set on the ground: {why}"));
+                    true
+                }
+            };
+            if done {
+                *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
         if let Some(line) = unsafe { crate::vehicle_spawn::tick(self.base, self.size) } {
             log(&format!("update {frame}: {line}"));
         }
@@ -982,6 +1051,7 @@ fn work_waits(frame: u64) -> bool {
         || WARP.try_lock().is_ok_and(|w| w.is_some())
         || crate::warp::active()
         || crate::vehicle_spawn::active()
+        || PLACE_SPAWN.try_lock().is_ok_and(|p| p.is_some())
         // What is kept up is looked at twice a second or so.
         || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
