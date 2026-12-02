@@ -88,6 +88,13 @@ struct PendingSpawn {
 
 static PENDING: OnceLock<Mutex<Option<PendingSpawn>>> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Where the last vehicle was created ([`take_spot`]): the game actions find that vehicle there.
+static SPOT: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+
+/// Where the last vehicle spawned here was set, once.
+pub fn take_spot() -> Option<[f32; 3]> {
+    SPOT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
 
 fn pending() -> &'static Mutex<Option<PendingSpawn>> {
     PENDING.get_or_init(|| Mutex::new(None))
@@ -365,6 +372,7 @@ unsafe fn create_vehicle(base: usize, size: usize, spawn: &PendingSpawn) -> Stri
     }
 
     if request_id >= 0 {
+        *SPOT.lock().unwrap_or_else(|e| e.into_inner()) = Some([world_x, world_y, world_z]);
         format!(
             "spawned {} at ({world_x:.1}, {world_y:.1}, {world_z:.1}) request={request_id}",
             spawn.label

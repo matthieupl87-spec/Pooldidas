@@ -135,7 +135,28 @@ static GOD_AT: AtomicU64 = AtomicU64::new(0);
 /// The update a vehicle was spawned at, and whether it is to be set on the ground (the title's own spawn places it
 /// high above): it is looked for over the next updates ([`PLACE_EVERY`], given up after [`PLACE_FOR`]), set on
 /// its wheels, and entered when [`SPAWN_INSIDE`] is on.
-static PLACE_SPAWN: Mutex<Option<(u64, bool)>> = Mutex::new(None);
+static PLACE_SPAWN: Mutex<Option<Placing>> = Mutex::new(None);
+
+/// A spawned vehicle still to be found ([`Game::place_spawned`]): from the update `at`, to be set on the ground or
+/// only entered, found where it was set or by its model.
+#[derive(Clone, Copy)]
+struct Placing {
+    at: u64,
+    ground: bool,
+    find: Find,
+}
+
+/// How the spawned vehicle is told from the others near the player (traffic, parked cars, the one the player is in).
+#[derive(Clone, Copy, Debug)]
+enum Find {
+    /// The streaming spawn's: within a few metres of the place it set the vehicle at.
+    Spot([f32; 3]),
+    /// The title's own spawn's (it drops the vehicle from above): near the player, of this model only.
+    Model(u64),
+}
+
+/// How near the place it was set a vehicle from the streaming spawn is looked for (metres).
+const SPOT_RADIUS: f32 = 4.0;
 static SPAWN_INSIDE: AtomicBool = AtomicBool::new(false);
 const PLACE_EVERY: u64 = 10;
 const PLACE_FOR: u64 = 300;
@@ -236,6 +257,8 @@ const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
 const SET_VEHICLE_ON_GROUND_PROPERLY: u64 = 0xFE1F_80AD_8D9C_CCDA;
 /// SET_PED_INTO_VEHICLE (Ped, Vehicle, int seat): -1 is the driver's seat.
 const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
+/// GET_VEHICLE_PED_IS_USING (Ped) -> Vehicle (two slots; 0 on foot).
+const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
 
 /// The most argument slots a native call passes.
 const NATIVE_SLOTS: usize = 32;
@@ -712,7 +735,8 @@ impl Game {
                     .iter()
                     .all(|&hash| self.natives.find(hash).is_some())
                 {
-                    *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((frame, true));
+                    *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Placing { at: frame, ground: true, find: Find::Model(key) });
                 }
                 Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
             }
@@ -812,27 +836,40 @@ impl Game {
         place.iter().all(|c| c.is_finite() && c.abs() < 1.0e6).then_some(place)
     }
 
-    /// The vehicle nearest the player (the one just spawned), set on its wheels on the ground below (`ground`), and
-    /// the player put in its driver's seat when [`SPAWN_INSIDE`] is on. `None` while there is none near yet.
+    /// The vehicle just spawned (`find`), set on its wheels on the ground below (`ground`), and the player put in its
+    /// driver's seat when [`SPAWN_INSIDE`] is on. `None` while it is not found yet: never another vehicle, and never
+    /// the one the player is in.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
-    unsafe fn place_spawned(&self, ground: bool) -> Result<Option<String>, String> {
+    unsafe fn place_spawned(&self, ground: bool, find: Find) -> Result<Option<String>, String> {
         // SAFETY: forwarded from this function's contract.
         let here = unsafe { self.world_position() }.ok_or("no player place")?;
-        let [x, y, z] = here.map(f32::to_bits);
+        let (centre, radius, model) = match find {
+            Find::Spot(spot) => (spot, SPOT_RADIUS, 0),
+            Find::Model(key) => (here, 80.0, key),
+        };
+        let [x, y, z] = centre.map(f32::to_bits);
         let at = [u64::from(x) | u64::from(y) << 32, u64::from(z)];
-        let radius = u64::from(80.0f32.to_bits());
-        // Any model; the flags the studio's earlier games take for "any vehicle", then none.
+        let radius = u64::from(radius.to_bits());
+        // SAFETY: as above; PLAYER_PED_ID takes no arguments.
+        let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
+        let mine = if self.natives.find(GET_VEHICLE_PED_IS_USING).is_some() {
+            // SAFETY: as above; GET_VEHICLE_PED_IS_USING with the ped's two slots (0 when on foot).
+            unsafe { self.native(GET_VEHICLE_PED_IS_USING, &[me[0], me[1]]) }?
+        } else {
+            [0; 4]
+        };
+        // The flags the studio's earlier games take for "any vehicle", then none.
         let mut car = [0u64; 4];
         for flags in [70, 0] {
             // SAFETY: as above; GET_CLOSEST_VEHICLE with its five slots.
-            car = unsafe { self.native(GET_CLOSEST_VEHICLE, &[at[0], at[1], radius, 0, flags]) }?;
+            car = unsafe { self.native(GET_CLOSEST_VEHICLE, &[at[0], at[1], radius, model, flags]) }?;
             if car[0] != 0 {
                 break;
             }
         }
-        if car[0] == 0 {
+        if car[0] == 0 || (car[0], car[1]) == (mine[0], mine[1]) {
             return Ok(None);
         }
         let place = |out: [u64; 4]| [out[0] as u32, (out[0] >> 32) as u32, out[1] as u32].map(f32::from_bits);
@@ -847,8 +884,6 @@ impl Game {
             line += &format!(": set on the ground (gave {}) from {before:?} to {after:?}", set[0] & 0xFF);
         }
         if SPAWN_INSIDE.load(Ordering::Relaxed) && self.natives.find(SET_PED_INTO_VEHICLE).is_some() {
-            // SAFETY: as above; PLAYER_PED_ID takes no arguments.
-            let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
             // SAFETY: as above; SET_PED_INTO_VEHICLE with the ped's and the vehicle's two slots and the seat (-1).
             unsafe { self.native(SET_PED_INTO_VEHICLE, &[me[0], me[1], car[0], car[1], u64::MAX]) }?;
             line += "; the player put in the driver's seat";
@@ -1015,9 +1050,11 @@ impl Game {
             log(&format!("update {frame}: {line}"));
         }
         let placing = *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, ground)) = placing.filter(|&(at, _)| frame > at && (frame - at).is_multiple_of(PLACE_EVERY)) {
+        if let Some(Placing { at, ground, find }) =
+            placing.filter(|p| frame > p.at && (frame - p.at).is_multiple_of(PLACE_EVERY))
+        {
             // SAFETY: forwarded from this function's contract.
-            let done = match unsafe { self.place_spawned(ground) } {
+            let done = match unsafe { self.place_spawned(ground, find) } {
                 Ok(Some(line)) => {
                     log(&format!("update {frame}: {line}"));
                     true
@@ -1034,8 +1071,10 @@ impl Game {
         }
         if let Some(line) = unsafe { crate::vehicle_spawn::tick(self.base, self.size) } {
             // On the ground already: only entered, if that is asked.
-            if line.starts_with("spawned ") && SPAWN_INSIDE.load(Ordering::Relaxed) {
-                *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((frame, false));
+            let spot = crate::vehicle_spawn::take_spot();
+            if let Some(spot) = spot.filter(|_| SPAWN_INSIDE.load(Ordering::Relaxed)) {
+                *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Placing { at: frame, ground: false, find: Find::Spot(spot) });
             }
             log(&format!("update {frame}: {line}"));
         }
