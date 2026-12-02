@@ -20,12 +20,27 @@ use super::{Game, PLAYER_PED_ID, SET_ENTITY_INVINCIBLE, log};
 /// the `joaat` of "loadout". Seen in the title by scripthook-vi's trainer: the collection replaces the ped's weapons.
 const GIVE_WEAPON_COLLECTION_TO_PED: u64 = 0x338D_A2FB_7665_FB50;
 const LOADOUT: u32 = 0x0665_32DD;
-/// The title's cheat collections, `joaat` of LOADOUT_CHEAT_BASIC_WEAPONS, _HEAVY_, _STEALTH_, _GUNSLINGER_ and
-/// LOADOUT_CHEAT_SP_0 to _9 (names from the native database's `loadouts.tsv`, CC BY 4.0; checked in the tests),
-/// in the menu's order.
+/// Loadouts the title's mission scripts give (names from the native database's `loadouts.tsv`, CC BY 4.0, all seen
+/// in scripts; the cheat-named ones there come from a word list and no script uses them), in the menu's order.
+const WEAPON_SET_NAMES: [&str; 14] = [
+    "LO_MISSION_DEFAULT_PISTOL",
+    "LO_MILITARY_PISTOL",
+    "LO_MISSION_DEFAULT_REVOLVER_COMPACT",
+    "LO_MISSION_DEFAULT_SMG_MICRO",
+    "LO_MISSION_DEFAULT_SMG_TACTICAL",
+    "LO_MISSION_DEFAULT_SHOTGUN_PUMP",
+    "LO_MISSION_DEFAULT_ASSAULT",
+    "LO_MISSION_DEFAULT_CARBINE",
+    "LO_BAN_FINAL_SWAT_RIFLE",
+    "LO_COA_SHIP_SNIPER",
+    "LO_COA_HELIS_ROCKET",
+    "LO_SWAT",
+    "LO_MELEE_BAT_EQUIPPED",
+    "LO_AG_TSS_MACHETE",
+];
+/// Their `joaat` (checked in the tests).
 const WEAPON_SETS: [u32; 14] = [
-    0xFCAF_BFAA, 0x487F_AADF, 0xDCEF_21B9, 0x8FC3_EC57, 0x9C9C_61DB, 0x9262_4D67, 0x74AC_91FC, 0xE9F5_7C98,
-    0xD7C4_D837, 0xBF89_A7C1, 0xAD5E_036A, 0x2320_EEEE, 0x0670_B58E, 0xF443_1133,
+    0x8DB3_5C42, 0x56DB_2FB0, 0x4BD7_8A34, 0xD8EB_8674, 0x6484_B32E, 0x2EB5_FE5B, 0xB718_0766, 0x17F4_910C, 0x93FD_DD81, 0x4995_C90B, 0x232C_F73F, 0xF2B9_74F6, 0xB8E2_9F0E, 0x8594_97C4,
 ];
 /// The set the menu's Weapon set shows.
 static WEAPON_SET: AtomicUsize = AtomicUsize::new(0);
@@ -398,7 +413,7 @@ unsafe fn give_weapon_set(game: &Game) -> Result<String, String> {
     let set = *WEAPON_SETS.get(index).ok_or("no such weapon set")?;
     // SAFETY: _GIVE_WEAPON_COLLECTION_TO_PED takes the ped and two 32-bit hashes, one slot each.
     unsafe { game.on_player(GIVE_WEAPON_COLLECTION_TO_PED, &[u64::from(set), u64::from(LOADOUT)]) }?;
-    Ok(format!("weapon set {index} ({set:#010x}) given"))
+    Ok(format!("weapon set {} ({set:#010x}) given", WEAPON_SET_NAMES[index]))
 }
 
 unsafe fn repair(game: &Game) -> Result<String, String> {
@@ -440,12 +455,8 @@ mod tests {
 
     #[test]
     fn weapon_sets_are_the_joaat_of_their_names() {
-        let names = ["BASIC_WEAPONS", "HEAVY_WEAPONS", "STEALTH_WEAPONS", "GUNSLINGER_WEAPONS"]
-            .map(|n| format!("LOADOUT_CHEAT_{n}"))
-            .into_iter()
-            .chain((0..10).map(|n| format!("LOADOUT_CHEAT_SP_{n}")));
-        for (name, hash) in names.zip(WEAPON_SETS) {
-            assert_eq!(super::super::joaat(&name), hash, "{name}");
+        for (name, hash) in WEAPON_SET_NAMES.iter().zip(WEAPON_SETS) {
+            assert_eq!(super::super::joaat(name), hash, "{name}");
         }
         assert_eq!(super::super::joaat("loadout"), LOADOUT);
         let pages = leonida_menu::tree::pages();

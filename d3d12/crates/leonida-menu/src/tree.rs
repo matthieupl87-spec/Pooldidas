@@ -42,10 +42,22 @@ const WEATHERS: [&str; 9] = [
     "Windy",
 ];
 
-/// The title's own cheat sets of weapons, in the order of `WEAPON_SETS` in the game actions.
+/// Sets of weapons the title's own missions give (their loadouts), in the order of `WEAPON_SETS` in the game actions.
 const WEAPON_SETS: [&str; 14] = [
-    "Basic", "Heavy", "Stealth", "Gunslinger", "Cheat set 0", "Cheat set 1", "Cheat set 2", "Cheat set 3",
-    "Cheat set 4", "Cheat set 5", "Cheat set 6", "Cheat set 7", "Cheat set 8", "Cheat set 9",
+    "Pistol",
+    "Military pistol",
+    "Compact revolver",
+    "Micro SMG",
+    "Tactical SMG",
+    "Pump shotgun",
+    "Assault rifle",
+    "Carbine",
+    "SWAT rifle",
+    "Sniper",
+    "Rocket launcher",
+    "SWAT kit",
+    "Bat",
+    "Machete",
 ];
 
 const SPAWN_MODELS: [&str; 8] = [
@@ -259,7 +271,7 @@ pub fn pages() -> Vec<Page> {
             Item::new(
                 "weapons.set",
                 "Weapon set",
-                "Use Left and Right to pick one of the game's own cheat sets of weapons, then choose Give weapon set.",
+                "Use Left and Right to pick a set of weapons the game's missions give, then choose Give weapon set.",
                 Kind::Choice(&WEAPON_SETS),
             ),
             action(
