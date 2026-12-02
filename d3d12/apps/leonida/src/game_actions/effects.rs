@@ -107,6 +107,13 @@ const SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x1DF5_91DA_54F2_AAC0
 const CLEAR_AREA: u64 = 0x1588_2A4E_C477_D569;
 /// The flag that took the vehicles away.
 const CLEAR_FLAG: u64 = 0xFFFF;
+/// Cleared once, the vehicles came back right after, police patrols with them (02/12): while No traffic is on the
+/// area is cleared again every [`CLEAR_EVERY_MS`].
+const CLEAR_EVERY_MS: u64 = 2000;
+/// When No traffic last cleared, in milliseconds since [`clock_ms`] started; `u64::MAX` = clear at the next update.
+static LAST_CLEAR_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// How many times the area was cleared since No traffic was turned on (logged at the 1st and every 30th).
+static CLEARS: AtomicUsize = AtomicUsize::new(0);
 /// How far around the player No traffic clears, in metres.
 const CLEAR_RADIUS: f32 = 300.0;
 /// Whether the road population was last turned off by No traffic (its natives hold until turned back).
@@ -621,13 +628,18 @@ unsafe fn no_traffic(game: &Game, on: bool) -> Result<(), String> {
             }
             native_if_found(game, SET_RANDOM_BOATS, &[u64::from(!on)])?;
         }
-        if on {
-            // SAFETY: forwarded from this function's contract.
-            unsafe { clear_around_player(game) }?;
-        }
+        LAST_CLEAR_MS.store(u64::MAX, Ordering::Relaxed);
+        CLEARS.store(0, Ordering::Relaxed);
     }
     if !on {
         return Ok(());
+    }
+    let now = clock_ms();
+    let last = LAST_CLEAR_MS.load(Ordering::Relaxed);
+    if last == u64::MAX || now.saturating_sub(last) >= CLEAR_EVERY_MS {
+        LAST_CLEAR_MS.store(now, Ordering::Relaxed);
+        // SAFETY: forwarded from this function's contract.
+        unsafe { clear_around_player(game) }?;
     }
     for hash in VEHICLE_DENSITY {
         // SAFETY: each takes one float, for this update.
@@ -657,8 +669,17 @@ unsafe fn clear_around_player(game: &Game) -> Result<(), String> {
     let place = [u64::from(bx) | u64::from(by) << 32, u64::from(bz)];
     // SAFETY: CLEAR_AREA with the place's two slots, a float radius and an int flag.
     unsafe { game.native(CLEAR_AREA, &[place[0], place[1], float(CLEAR_RADIUS), CLEAR_FLAG]) }?;
-    log(&format!("no traffic: clear area {CLEAR_RADIUS} m around {x:.1} {y:.1} {z:.1}, flag {CLEAR_FLAG:#x}"));
+    let n = CLEARS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n % 30 == 0 {
+        log(&format!("no traffic: clear area no. {n}, {CLEAR_RADIUS} m around {x:.1} {y:.1} {z:.1}, flag {CLEAR_FLAG:#x}"));
+    }
     Ok(())
+}
+
+/// Milliseconds since the first call.
+fn clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX - 1)
 }
 
 unsafe fn no_peds(game: &Game, on: bool) -> Result<(), String> {
