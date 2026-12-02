@@ -144,6 +144,7 @@ pub fn pages() -> Vec<Page> {
                 "Never wanted",
                 "The police never come after the player.",
             ),
+            toggle("player.no_wanted", "No wanted level", "Crimes give no stars: wanted level off, the police ignore you."),
             Item::new(
                 "player.wanted",
                 "Wanted level",
@@ -204,6 +205,7 @@ pub fn pages() -> Vec<Page> {
             action("vehicle.fix_tyres", "Fix tyres", "Mend the current vehicle's burst tyres."),
             toggle("vehicle.tyres", "Bulletproof tyres", "The current vehicle's tyres cannot burst."),
             toggle("vehicle.lights", "Unbreakable lights", "The current vehicle's lights cannot break."),
+            toggle("vehicle.mine", "My vehicle", "The vehicle you are in is yours: not stolen, the police do not come for it."),
             action(
                 "vehicle.flip",
                 "Flip upright",

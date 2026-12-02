@@ -870,6 +870,10 @@ impl Game {
             }
         }
         if car[0] == 0 || (car[0], car[1]) == (mine[0], mine[1]) {
+            log(&format!(
+                "spawned vehicle not found yet ({find:?}, radius {radius:#x}): closest gave {:#x} {:#x}, the player's {:#x} {:#x}",
+                car[0], car[1], mine[0], mine[1]
+            ));
             return Ok(None);
         }
         let place = |out: [u64; 4]| [out[0] as u32, (out[0] >> 32) as u32, out[1] as u32].map(f32::from_bits);

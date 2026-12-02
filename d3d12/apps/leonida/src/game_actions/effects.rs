@@ -90,6 +90,19 @@ const VEHICLE_DENSITY: [u64; 3] = [0x03D8_4ECC_9F9C_8B14, 0x6F1E_15F3_E06E_2BBB,
 /// SET_PED_DENSITY_MULTIPLIER_THIS_FRAME (float): inferred-medium; SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME
 /// (float): corroborated.
 const PED_DENSITY: [u64; 2] = [0x20E1_0293_D13A_DD21, 0x5E3F_C767_85AA_9EBC];
+/// _SET_DISABLE_PLAYER_WANTED_LEVEL (Ped player, BOOL disable), SET_POLICE_IGNORE_PLAYER (Ped player, BOOL),
+/// SET_MAX_WANTED_LEVEL (int) and GET_MAX_WANTED_LEVEL () -> int: nativedb names, not yet seen to work.
+const SET_DISABLE_PLAYER_WANTED_LEVEL: u64 = 0xC6E0_04E4_798B_2EC7;
+const SET_POLICE_IGNORE_PLAYER: u64 = 0x3CDC_5451_252F_7504;
+const SET_MAX_WANTED_LEVEL: u64 = 0x11DC_91E6_D75B_42D3;
+const GET_MAX_WANTED_LEVEL: u64 = 0x1D48_67B5_2FB3_052E;
+/// SET_VEHICLE_IS_STOLEN (Vehicle, BOOL), SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER (Vehicle, BOOL) and
+/// SET_VEHICLE_INFLUENCES_WANTED_LEVEL (Vehicle, BOOL): nativedb names, not yet seen to work.
+const SET_VEHICLE_IS_STOLEN: u64 = 0x200D_A365_93CD_037E;
+const SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER: u64 = 0x12C6_863A_44A5_C057;
+const SET_VEHICLE_INFLUENCES_WANTED_LEVEL: u64 = 0x02AF_E25D_3E7B_D0BF;
+/// The most stars the title allowed before No wanted level set it to 0 (-1: not read yet).
+static MAX_WANTED_BEFORE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 /// SET_CREATE_RANDOM_COPS (BOOL): corroborated.
 const SET_CREATE_RANDOM_COPS: u64 = 0xFDB2_AC92_EFD1_974D;
 /// SET_GRAVITY_LEVEL (int): inferred-medium. In the studio's earlier games 0 is the usual gravity and 1 a low one.
@@ -138,7 +151,7 @@ struct Action {
     run: unsafe fn(&Game) -> Result<String, String>,
 }
 
-static TOGGLES: [Toggle; 13] = [
+static TOGGLES: [Toggle; 15] = [
     Toggle { id: "player.invisible", natives: &[PLAYER_PED_ID, SET_ENTITY_VISIBLE], keep: Keep::Every(60), set: invisible },
     Toggle { id: "player.no_ragdoll", natives: &[PLAYER_PED_ID, SET_PED_CAN_RAGDOLL], keep: Keep::Every(60), set: no_ragdoll },
     Toggle { id: "player.stamina", natives: &[PLAYER_PED_ID, RESTORE_PED_STAMINA], keep: Keep::Every(15), set: stamina },
@@ -177,6 +190,24 @@ static TOGGLES: [Toggle; 13] = [
     Toggle { id: "world.no_traffic", natives: &VEHICLE_DENSITY, keep: Keep::EveryUpdate, set: no_traffic },
     Toggle { id: "world.no_peds", natives: &PED_DENSITY, keep: Keep::EveryUpdate, set: no_peds },
     Toggle { id: "world.no_police", natives: &[SET_CREATE_RANDOM_COPS], keep: Keep::OnChange, set: no_police },
+    Toggle {
+        id: "player.no_wanted",
+        natives: &[PLAYER_PED_ID, SET_DISABLE_PLAYER_WANTED_LEVEL, SET_POLICE_IGNORE_PLAYER, SET_MAX_WANTED_LEVEL, GET_MAX_WANTED_LEVEL],
+        keep: Keep::Every(30),
+        set: no_wanted,
+    },
+    Toggle {
+        id: "vehicle.mine",
+        natives: &[
+            PLAYER_PED_ID,
+            GET_VEHICLE_PED_IS_USING,
+            SET_VEHICLE_IS_STOLEN,
+            SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER,
+            SET_VEHICLE_INFLUENCES_WANTED_LEVEL,
+        ],
+        keep: Keep::Every(30),
+        set: mine,
+    },
 ];
 
 static ACTIONS: [Action; 8] = [
@@ -439,6 +470,41 @@ unsafe fn no_peds(game: &Game, on: bool) -> Result<(), String> {
 unsafe fn no_police(game: &Game, on: bool) -> Result<(), String> {
     // SAFETY: SET_CREATE_RANDOM_COPS takes a BOOL.
     unsafe { game.native(SET_CREATE_RANDOM_COPS, &[u64::from(!on)]) }.map(|_| ())
+}
+
+/// The police never look for the player: the title's wanted level disabled for the player, the police told to ignore
+/// them, the most stars allowed 0 (put back as it was when off), and stars already there cleared.
+unsafe fn no_wanted(game: &Game, on: bool) -> Result<(), String> {
+    if on && MAX_WANTED_BEFORE.load(Ordering::Relaxed) < 0 {
+        // SAFETY: GET_MAX_WANTED_LEVEL takes no arguments.
+        let max = unsafe { game.native(GET_MAX_WANTED_LEVEL, &[]) }?[0] as u32 as i32;
+        MAX_WANTED_BEFORE.store(i64::from(max.clamp(1, 6)), Ordering::Relaxed);
+    }
+    // SAFETY: the player's two slots, then a BOOL.
+    unsafe { game.on_player(SET_DISABLE_PLAYER_WANTED_LEVEL, &[u64::from(on)]) }?;
+    // SAFETY: as above.
+    unsafe { game.on_player(SET_POLICE_IGNORE_PLAYER, &[u64::from(on)]) }?;
+    let max = if on { 0 } else { MAX_WANTED_BEFORE.swap(-1, Ordering::Relaxed).max(1) as u64 };
+    // SAFETY: SET_MAX_WANTED_LEVEL takes an int.
+    unsafe { game.native(SET_MAX_WANTED_LEVEL, &[max]) }?;
+    if on && game.natives.find(super::CLEAR_PLAYER_WANTED_LEVEL).is_some() {
+        // SAFETY: CLEAR_PLAYER_WANTED_LEVEL takes the player's two slots.
+        unsafe { game.on_player(super::CLEAR_PLAYER_WANTED_LEVEL, &[]) }?;
+    }
+    Ok(())
+}
+
+/// The vehicle the player is in is theirs: not stolen, owned by the player, and not a reason for the police to come.
+unsafe fn mine(game: &Game, on: bool) -> Result<(), String> {
+    if !on {
+        return Ok(());
+    }
+    // SAFETY: the vehicle's two slots, then a BOOL, for each.
+    unsafe { game.on_vehicle(SET_VEHICLE_IS_STOLEN, &[0]) }?;
+    // SAFETY: as above.
+    unsafe { game.on_vehicle(SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER, &[1]) }?;
+    // SAFETY: as above.
+    unsafe { game.on_vehicle(SET_VEHICLE_INFLUENCES_WANTED_LEVEL, &[0]) }
 }
 
 unsafe fn moon_gravity(game: &Game, on: bool) -> Result<(), String> {
