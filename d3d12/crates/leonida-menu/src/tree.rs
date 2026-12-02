@@ -24,9 +24,13 @@ const SETTINGS: usize = 10;
 const DISPLAY: usize = 11;
 const MENU: usize = 12;
 
+/// The vehicle groups' pages (`crate::vehicles`), then their categories'.
+const VEHICLE_GROUPS: usize = MENU + 1;
+const VEHICLE_CATEGORIES: usize = VEHICLE_GROUPS + crate::vehicles::GROUPS.len();
+
 /// The Lua mods' page, when the mods run (`crate::mods`): the first page
 /// after Leonida's own, and the mods' pages follow it.
-pub const MODS: usize = MENU + 1;
+pub const MODS: usize = VEHICLE_CATEGORIES + crate::vehicles::CATEGORIES;
 
 /// Frame-rate caps offered: the title's own pace, frames a second, none.
 const CAPS: [&str; 8] = ["Game", "30", "40", "60", "90", "120", "144", "None"];
@@ -90,7 +94,7 @@ pub fn pages() -> Vec<Page> {
             title: "",
             items: Vec::new()
         };
-        MENU + 1
+        MODS
     ];
     pages[MAIN] = Page {
         title: "Main menu",
@@ -222,9 +226,40 @@ pub fn pages() -> Vec<Page> {
             ),
         ],
     };
-    pages[SPAWN] = Page {
-        title: "Spawn vehicle",
-        items: vec![
+    let mut spawn: Vec<Item> = crate::vehicles::GROUPS
+        .iter()
+        .enumerate()
+        .map(|(i, g)| page(g.page, g.label, g.help, VEHICLE_GROUPS + i))
+        .collect();
+    let mut next = VEHICLE_CATEGORIES;
+    for (i, group) in crate::vehicles::GROUPS.iter().enumerate() {
+        let mut items = Vec::new();
+        for c in group.categories {
+            items.push(page(c.page, c.label, "Pick a model, then Spawn.", next));
+            pages[next] = Page {
+                title: c.label,
+                items: vec![
+                    Item::new(
+                        c.choice,
+                        "Model",
+                        "Use Left and Right to pick a model, then choose Spawn.",
+                        Kind::Choice(c.names),
+                    ),
+                    action(
+                        c.spawn,
+                        "Spawn",
+                        "The model chosen above, on the ground in front of the player.",
+                    ),
+                ],
+            };
+            next += 1;
+        }
+        pages[VEHICLE_GROUPS + i] = Page {
+            title: group.label,
+            items,
+        };
+    }
+    spawn.extend([
             Item::new(
                 "spawn.model",
                 "Vehicle model",
@@ -265,7 +300,10 @@ pub fn pages() -> Vec<Page> {
                 "A helicopter beside the player.",
             ),
             action("spawn.plane", "Plane", "A small plane beside the player."),
-        ],
+    ]);
+    pages[SPAWN] = Page {
+        title: "Spawn vehicle",
+        items: spawn,
     };
     pages[WEAPONS] = Page {
         title: "Weapons",

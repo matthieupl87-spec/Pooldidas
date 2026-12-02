@@ -26,13 +26,14 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use leonida_loader::game_actions::{self as places, Site, Sites};
 use leonida_loader::natives::{self, Natives};
 use leonida_menu::model::Value;
+use leonida_menu::vehicles;
 
 use crate::player::mem;
 
@@ -136,6 +137,8 @@ static GOD_AT: AtomicU64 = AtomicU64::new(0);
 static PLACE_SPAWN: Mutex<Option<u64>> = Mutex::new(None);
 const PLACE_EVERY: u64 = 10;
 const PLACE_FOR: u64 = 300;
+/// The model picked on each vehicle category's page (`leonida_menu::vehicles`).
+static CATEGORY_PICK: [AtomicUsize; vehicles::CATEGORIES] = [const { AtomicUsize::new(0) }; vehicles::CATEGORIES];
 static SPAWN_MODEL_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Whether the natives that give the player's place in the world were found; that place, and the update it was read
 /// at (on the title's thread, every [`WORLD_EVERY`] updates: the menu's thread may not call a native).
@@ -1171,6 +1174,9 @@ fn available(id: &str) -> Option<Result<(), String>> {
                 .then_some(())
                 .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
         }),
+        id if vehicles::category(id).is_some() && crate::warp::supported_build(&game.sites, game.size) => {
+            game.ready(&[Site::PlayerPed], true)
+        }
         "spawn.model" | "spawn.selected" if crate::warp::supported_build(&game.sites, game.size) => {
             game.ready(&[Site::PlayerPed], true)
         }
@@ -1217,6 +1223,10 @@ fn value(id: &str) -> Option<Value> {
         "player.never_wanted" => Value::Bool(NEVER_WANTED.load(Ordering::Relaxed)),
         "player.god" => Value::Bool(GOD.load(Ordering::Relaxed)),
         "spawn.model" => Value::Index(SPAWN_MODEL_INDEX.load(Ordering::Relaxed)),
+        id if vehicles::category(id).is_some_and(|(_, c)| c.choice == id) => {
+            let (i, _) = vehicles::category(id)?;
+            Value::Index(CATEGORY_PICK[i].load(Ordering::Relaxed))
+        }
         "weapons.set" => Value::Index(effects::weapon_set()),
         "time.hour" => Value::Number(f64::from(game.clock().map_or(0, |(hour, _, _)| hour))),
         "time.paused" => {
@@ -1248,6 +1258,23 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             "Asked the title for its own health cheat.".into(),
         ),
         ("weapons.set", Value::Index(idx)) => Ok(Some(effects::choose_weapon_set(idx).unwrap_or_else(|| "No such weapon set.".into()))),
+        (id, value) if vehicles::category(id).is_some() && crate::warp::supported_build(&game.sites, game.size) => {
+            let (i, category) = vehicles::category(id)?;
+            if id == category.choice {
+                let Value::Index(pick) = value else { return Some(Err("Not a model.".into())) };
+                let Some(name) = category.names.get(pick) else { return Some(Err("No such model.".into())) };
+                CATEGORY_PICK[i].store(pick, Ordering::Relaxed);
+                Ok(Some(format!("Selected {name}. Choose Spawn to spawn it.")))
+            } else {
+                let pick = CATEGORY_PICK[i].load(Ordering::Relaxed);
+                let (Some(&model), Some(name)) = (category.models.get(pick), category.names.get(pick)) else {
+                    return Some(Err("No such model.".into()));
+                };
+                // The streaming spawn puts it on the ground in front of the player; the title's own (dropped from
+                // higher, then set on the ground) if that one cannot.
+                asked(Request::SpawnPreset { label: model, hash: model_key(model) }, format!("Spawning {name}."))
+            }
+        }
         ("spawn.model", Value::Index(idx))
             if crate::warp::supported_build(&game.sites, game.size) =>
         {
