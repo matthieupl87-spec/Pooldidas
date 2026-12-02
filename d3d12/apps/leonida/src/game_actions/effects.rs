@@ -226,7 +226,7 @@ pub(super) fn available(game: &Game, id: &str) -> Option<Result<(), String>> {
     let natives = toggle(id).map(|(_, t)| t.natives).or_else(|| ACTIONS.iter().find(|a| a.id == id).map(|a| a.natives))?;
     let needs_player = natives.contains(&PLAYER_PED_ID);
     // These read or write the title's memory at 1.0.2.1's places: not offered on another build.
-    if matches!(id, "player.cash" | "vehicle.parts") && !known_build(game) {
+    if matches!(id, "player.cash" | "vehicle.parts") && !crate::warp::supported_build(&game.sites, game.size) {
         return Some(Err("Not in this executable: the places it uses are 1.0.2.1's.".to_owned()));
     }
     Some(game.ready(&[], needs_player).and_then(|()| {
