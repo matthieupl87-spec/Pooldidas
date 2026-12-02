@@ -101,14 +101,12 @@ const DISABLE_AMBIENT_ROAD_POPULATION: u64 = 0x577D_A37A_3923_3D5C;
 const ENABLE_AMBIENT_ROAD_POPULATION: u64 = 0x1ADD_715E_436F_420B;
 const SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x1DF5_91DA_54F2_AAC0;
 /// CLEAR_AREA (Vector3 in two slots, float radius, int flag): a `guide` name. Called once when No traffic is turned
-/// on, around the player, to take away the vehicles already there (the densities above only stop new ones). With the
-/// flag 0 it ran without error and left the vehicles (02/12); what the flag does is not known, so each time No traffic
-/// is turned on the next flag of [`CLEAR_FLAGS`] is tried, and logged (trial).
+/// on, around the player, to take away the vehicles already there (the densities above only stop new ones). Seen in
+/// game (02/12): the flags 0, 1, 2, 4 ... 128 one at a time left the vehicles; 0xffff took them away, without a crash.
+/// Which of its bits does it is not known.
 const CLEAR_AREA: u64 = 0x1588_2A4E_C477_D569;
-/// The flags tried in turn, one bit at a time, then all of them; after the last one it starts again.
-const CLEAR_FLAGS: [u64; 9] = [1, 2, 4, 8, 16, 32, 64, 128, 0xFFFF];
-/// How many times No traffic has cleared (which flag comes next).
-static CLEAR_TRIES: AtomicUsize = AtomicUsize::new(0);
+/// The flag that took the vehicles away.
+const CLEAR_FLAG: u64 = 0xFFFF;
 /// How far around the player No traffic clears, in metres.
 const CLEAR_RADIUS: f32 = 300.0;
 /// Whether the road population was last turned off by No traffic (its natives hold until turned back).
@@ -657,11 +655,9 @@ unsafe fn clear_around_player(game: &Game) -> Result<(), String> {
     };
     let [bx, by, bz] = [x, y, z].map(f32::to_bits);
     let place = [u64::from(bx) | u64::from(by) << 32, u64::from(bz)];
-    let n = CLEAR_TRIES.fetch_add(1, Ordering::Relaxed);
-    let flag = CLEAR_FLAGS[n % CLEAR_FLAGS.len()];
     // SAFETY: CLEAR_AREA with the place's two slots, a float radius and an int flag.
-    unsafe { game.native(CLEAR_AREA, &[place[0], place[1], float(CLEAR_RADIUS), flag]) }?;
-    log(&format!("no traffic: clear area try {} of {}, flag {flag:#x}, {CLEAR_RADIUS} m around {x:.1} {y:.1} {z:.1}", n % CLEAR_FLAGS.len() + 1, CLEAR_FLAGS.len()));
+    unsafe { game.native(CLEAR_AREA, &[place[0], place[1], float(CLEAR_RADIUS), CLEAR_FLAG]) }?;
+    log(&format!("no traffic: clear area {CLEAR_RADIUS} m around {x:.1} {y:.1} {z:.1}, flag {CLEAR_FLAG:#x}"));
     Ok(())
 }
 
