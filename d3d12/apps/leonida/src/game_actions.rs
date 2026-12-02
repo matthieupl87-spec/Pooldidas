@@ -731,6 +731,8 @@ impl Game {
                     unsafe { std::mem::transmute(spawn) };
                 // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
                 unsafe { call(key) };
+                // SAFETY: on the title's thread, from the deferred call.
+                unsafe { effects::spawned(self, frame) };
                 if [GET_CLOSEST_VEHICLE, SET_VEHICLE_ON_GROUND_PROPERLY, GET_ENTITY_COORDS]
                     .iter()
                     .all(|&hash| self.natives.find(hash).is_some())
@@ -1043,6 +1045,8 @@ impl Game {
         }
         // SAFETY: forwarded from this function's contract.
         unsafe { effects::keep_up(self, frame) };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { effects::tracker_after_spawn(self, frame) };
         if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
             let (hour, minute, second) = local_time();
             if self.clock().is_some_and(|(h, m, _)| (h, m) != (hour, minute)) {
@@ -1076,6 +1080,10 @@ impl Game {
         if let Some(line) = unsafe { crate::vehicle_spawn::tick(self.base, self.size) } {
             // On the ground already: only entered, if that is asked.
             let spot = crate::vehicle_spawn::take_spot();
+            if spot.is_some() {
+                // SAFETY: forwarded from this function's contract.
+                unsafe { effects::spawned(self, frame) };
+            }
             if let Some(spot) = spot.filter(|_| SPAWN_INSIDE.load(Ordering::Relaxed)) {
                 *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Placing { at: frame, ground: false, find: Find::Spot(spot) });

@@ -498,6 +498,52 @@ unsafe fn tracker(game: &Game) -> Result<String, String> {
     Ok(line)
 }
 
+/// After a spawn: the update until which the next vehicle the player gets into has its tracker taken out (0: none),
+/// and the vehicle the player was in at the spawn (never that one).
+static TRACKER_AFTER_SPAWN: std::sync::Mutex<Option<(u64, Option<[u64; 2]>)>> = std::sync::Mutex::new(None);
+/// How many updates a spawned vehicle is waited for (some minutes at the title's rates here), and how often.
+const TRACKER_WAIT: u64 = 3_600;
+const TRACKER_EVERY: u64 = 15;
+
+/// A vehicle was spawned at `frame`: the next one the player gets into has its tracker taken out.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn spawned(game: &Game, frame: u64) {
+    // SAFETY: forwarded from this function's contract.
+    let was_in = unsafe { game.vehicle_ref() }.ok();
+    *TRACKER_AFTER_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((frame + TRACKER_WAIT, was_in));
+}
+
+/// Takes the tracker out of the spawned vehicle once the player is in it (see [`spawned`]).
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn tracker_after_spawn(game: &Game, frame: u64) {
+    let mut pending = TRACKER_AFTER_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((until, was_in)) = *pending else { return };
+    if frame > until {
+        *pending = None;
+        log(&format!("update {frame}: tracker after spawn: no new vehicle entered"));
+        return;
+    }
+    if !frame.is_multiple_of(TRACKER_EVERY) {
+        return;
+    }
+    // SAFETY: forwarded from this function's contract.
+    let Ok(car) = (unsafe { game.vehicle_ref() }) else { return };
+    if Some(car) == was_in {
+        return;
+    }
+    *pending = None;
+    drop(pending);
+    // SAFETY: as above.
+    match unsafe { tracker(game) } {
+        Ok(line) => log(&format!("update {frame}: tracker after spawn: {line}")),
+        Err(why) => log(&format!("update {frame}: tracker after spawn failed: {why}")),
+    }
+}
+
 unsafe fn boost(game: &Game, on: bool) -> Result<(), String> {
     // SAFETY: SET_VEHICLE_CHEAT_POWER_INCREASE takes the vehicle and a float; 1 is its own power.
     unsafe { game.on_vehicle(SET_VEHICLE_CHEAT_POWER_INCREASE, &[float(if on { BOOST_POWER } else { 1.0 })]) }
