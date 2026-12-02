@@ -447,37 +447,36 @@ unsafe fn vehicle_god(game: &Game, on: bool) -> Result<(), String> {
 const TRACKER_QUERY: u64 = 0x5F92_5840_40AF_FA8B;
 const TRACKER_SET_A: u64 = 0xBAF4_5734_DD93_7C4E;
 const TRACKER_SET_B: u64 = 0xF8D9_720A_B963_3C40;
-const TRACKER_KINDS: [&str; 5] = ["integrated_tracker", "tracker", "advanced_tracker", "military_tracker", "aircraft_tracker"];
 
-/// The current vehicle's answer to [`TRACKER_QUERY`] for each tracker kind.
-unsafe fn tracker_state(game: &Game, car: [u64; 2]) -> Result<Vec<u32>, String> {
-    TRACKER_KINDS
-        .iter()
-        .map(|kind| {
-            // SAFETY: the vehicle's two slots, then an int.
-            unsafe { game.native(TRACKER_QUERY, &[car[0], car[1], u64::from(joaat(kind))]) }.map(|r| r[0] as u32)
-        })
-        .collect()
-}
-
-/// Trial: asks the current vehicle which trackers it has, then gives each kind it has to one of the two unnamed
-/// setters with 0, and asks again, logging each step; then the other setter if the first changed nothing.
+/// Trial: the current vehicle's "tracker" slot (the query gave `advanced_tracker` for a spawned car), then each
+/// unnamed setter given the slot's kind and 0 (empty), then the kind and the tracker it holds, asking again after
+/// each and stopping at the first that changes the answer. Each step is logged.
 unsafe fn tracker(game: &Game) -> Result<String, String> {
     // SAFETY: forwarded from this function's contract.
     let car = unsafe { game.vehicle_ref() }?;
-    // SAFETY: as above.
-    let before = unsafe { tracker_state(game, car) }?;
-    let mut line = format!("tracker kinds {TRACKER_KINDS:?}: before {before:?}");
-    for setter in [TRACKER_SET_B, TRACKER_SET_A] {
-        for (kind, &had) in TRACKER_KINDS.iter().zip(&before) {
-            if had != 0 {
-                // SAFETY: the vehicle's two slots, then an int.
-                unsafe { game.native(setter, &[car[0], car[1], u64::from(joaat(kind))]) }?;
-            }
-        }
-        // SAFETY: as above.
-        let after = unsafe { tracker_state(game, car) }?;
-        line += &format!("; after {setter:#018x}: {after:?}");
+    let slot = u64::from(joaat("tracker"));
+    // SAFETY: as above; the vehicle's two slots, then an int.
+    let ask = || unsafe { game.native(TRACKER_QUERY, &[car[0], car[1], slot]) }.map(|r| r[0] as u32);
+    let before = ask()?;
+    let mut line = format!("tracker slot holds {before:#010x}");
+    if before == 0 {
+        return Ok(line + " (none)");
+    }
+    let held = u64::from(before);
+    let tries: [(u64, &[u64]); 6] = [
+        (TRACKER_SET_B, &[slot, 0]),
+        (TRACKER_SET_A, &[slot, 0]),
+        (TRACKER_SET_B, &[held]),
+        (TRACKER_SET_A, &[held]),
+        (TRACKER_SET_B, &[0]),
+        (TRACKER_SET_A, &[0]),
+    ];
+    for (setter, rest) in tries {
+        let args: Vec<u64> = [car[0], car[1]].into_iter().chain(rest.iter().copied()).collect();
+        // SAFETY: as above; each setter with the vehicle's two slots and ints after them.
+        unsafe { game.native(setter, &args) }?;
+        let after = ask()?;
+        line += &format!("; {setter:#018x}{rest:x?} -> {after:#010x}");
         if after != before {
             break;
         }
