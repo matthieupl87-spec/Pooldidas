@@ -179,11 +179,12 @@ static TOGGLES: [Toggle; 13] = [
     Toggle { id: "world.no_police", natives: &[SET_CREATE_RANDOM_COPS], keep: Keep::OnChange, set: no_police },
 ];
 
-static ACTIONS: [Action; 7] = [
+static ACTIONS: [Action; 8] = [
     Action { id: "weapons.all", natives: &[PLAYER_PED_ID, VI_GIVE_ITEM_TO_PED_ASYNC], run: give_weapon_set },
     Action { id: "vehicle.repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FIXED], run: repair },
     Action { id: "vehicle.fix_tyres", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_TYRE_FIXED], run: fix_tyres },
     Action { id: "vehicle.snapshot", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING], run: snapshot },
+    Action { id: "player.cash", natives: &[], run: cash },
     Action { id: "vehicle.parts", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING], run: parts },
     Action { id: "vehicle.clean", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DIRT_LEVEL], run: clean },
     Action {
@@ -477,6 +478,99 @@ const FN_ENTITY_FROM_REF: usize = 0x00D3_5050;
 /// 1.0.2.1: two of the title's per-vehicle lookups by the entity's word at +0x9C, as its vehicle commands do.
 const FN_VEHICLE_LOOKUP_A: usize = 0x0505_6860;
 const FN_VEHICLE_LOOKUP_B: usize = 0x04E6_8150;
+/// 1.0.2.1: where the title keeps its inventory manager (a pointer), which maps inventory ids to inventories.
+/// The way to the cash carried below is fraustiz/fro-trainer's (`samples/trainer/trainer.hpp`, `trainer::cash`,
+/// MIT licence), found from the title's balance native; rewritten here, not copied.
+const CASH_MANAGER: usize = 0x0A92_2BD8;
+/// The player's inventory (Jason), and the title's cap on cash carried.
+const CASH_INVENTORY: u32 = 0xC000_0003;
+const CASH_CAP: u32 = 20_000;
+
+/// Jenkins one-at-a-time of the lower-cased name: the title's item names and categories.
+fn joaat(name: &str) -> u32 {
+    let mut h = 0u32;
+    for c in name.bytes().map(|c| c.to_ascii_lowercase()) {
+        h = h.wrapping_add(u32::from(c));
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// In a map of `count` groups of 16 control bytes then 16 slots of `slot` bytes (a control byte with its top bit
+/// set is an empty slot), each slot's 64-bit value at `value_at`, with its first 32-bit word.
+fn map_slots(groups: usize, count: u32, slot: usize, value_at: usize) -> Vec<(u32, usize)> {
+    use crate::player::mem;
+    let mut out = Vec::new();
+    if groups < 0x1_0000 || count == 0 || count > 4096 {
+        return out;
+    }
+    let size = 16 + 16 * slot;
+    for i in 0..count as usize {
+        let Some(g) = mem::read_vec(groups + i * size, size) else { break };
+        for s in (0..16).filter(|&s| g[s] & 0x80 == 0) {
+            let at = 16 + s * slot;
+            let key = u32::from_le_bytes([g[at], g[at + 1], g[at + 2], g[at + 3]]);
+            let value = u64::from_le_bytes(g[at + value_at..at + value_at + 8].try_into().unwrap_or_default());
+            out.push((key, value as usize));
+        }
+    }
+    out
+}
+
+/// Where the cash the player carries is counted (a u32), found the way the title's balance native finds it: the
+/// inventory manager's map (count +0x77C8, groups +0x77D0, slots of {u32 id, u64 inventory}) gives the player's
+/// inventory; its tag at +0x0C and its item map at +0x10 (count +0x60, groups +0x68, slots of {16-byte id, u64
+/// item}); an item's amount at +0x18, its parent at +0x30, its definition at +0x38 (name +0x08, category +0x10),
+/// its place in its parent at +0x40. The item map is shared with another inventory that has cash of its own: the
+/// player's is the "currency_cash" item filed, up its parents, under the one whose place is the player's tag.
+fn cash_amount_at(base: usize) -> Option<usize> {
+    use crate::player::mem;
+    let word = |at: usize| mem::read_vec(at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let ptr = |at: usize| mem::read_u64(at).map(|v| v as usize).filter(|&v| v >= 0x1_0000);
+    let manager = ptr(base + CASH_MANAGER)?;
+    let inventories = map_slots(ptr(manager + 0x77D0)?, word(manager + 0x77C8)?, 16, 8);
+    let inventory = inventories.iter().find(|&&(id, _)| id == CASH_INVENTORY).map(|&(_, at)| at)?;
+    let tag = word(inventory + 0x0C)?;
+    let items = ptr(inventory + 0x10)?;
+    let (name, category) = (joaat("currency_cash"), joaat("currency"));
+    map_slots(ptr(items + 0x68)?, word(items + 0x60)?, 24, 16).into_iter().find_map(|(_, item)| {
+        let def = ptr(item + 0x38)?;
+        if word(def + 0x08)? != name || word(def + 0x10)? != category {
+            return None;
+        }
+        let mut at = item;
+        for _ in 0..8 {
+            let parent = ptr(at + 0x30)?;
+            if word(parent + 0x40) == Some(tag) {
+                return Some(item + 0x18);
+            }
+            at = parent;
+        }
+        None
+    })
+}
+
+/// Fills the cash the player carries up to the title's cap (20 000 $). Only that amount is written: writing
+/// other copies too had broken purchases in fro-trainer's runs, the amount alone kept them working.
+unsafe fn cash(game: &Game) -> Result<String, String> {
+    use crate::player::mem;
+    if !crate::warp::supported_build(&game.sites, game.size) {
+        return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
+    }
+    let at = cash_amount_at(game.base).ok_or("the player's cash was not found in the inventory")?;
+    let before = mem::read_vec(at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or("unreadable")?;
+    if before >= CASH_CAP {
+        return Ok(format!("cash already {before} $ (the game's cap is {CASH_CAP})"));
+    }
+    if !mem::write(at, &CASH_CAP.to_le_bytes()) {
+        return Err("the cash could not be written".into());
+    }
+    Ok(format!("cash {before} -> {CASH_CAP} $"))
+}
+
 /// The current vehicle's table entry, through the title's resolver (1.0.2.1 only: the caller checks the build).
 unsafe fn vehicle_entry(game: &Game) -> Result<usize, String> {
     // SAFETY: forwarded from this function's contract.
@@ -702,5 +796,12 @@ mod tests {
         assert_eq!(items[4], (0xee00_b52c, 1, 0x13f));
         assert_eq!(items[6], (0xc656_0bef, 0, 0));
         assert!(find_parts(&[0u8; 64]).is_none());
+    }
+
+    #[test]
+    fn item_names_hash_as_the_title_does() {
+        assert_eq!(joaat("currency_cash"), 0x7C40_7083);
+        assert_eq!(joaat("CURRENCY_CASH"), joaat("currency_cash"));
+        assert_eq!(joaat("ganado"), 0xCB84_DF29, "the vehicle's name hash seen next to its item list");
     }
 }

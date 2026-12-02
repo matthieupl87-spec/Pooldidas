@@ -161,6 +161,7 @@ pub fn pages() -> Vec<Page> {
                 "Clear wanted level",
                 "Lose the police at once.",
             ),
+            action("player.cash", "Money: 20 000 $", "Fills the cash you carry up to the game's cap (20 000 $)."),
             action("player.heal", "Heal and armour", "Full health and armour."),
             toggle(
                 "player.stamina",
