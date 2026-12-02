@@ -536,7 +536,28 @@ unsafe fn no_police(game: &Game, on: bool) -> Result<(), String> {
 
 /// The police never look for the player: the title's wanted level disabled for the player, the police told to ignore
 /// them, the most stars allowed 0 (put back as it was when off), and stars already there cleared.
+/// GET_PLAYER_WANTED_LEVEL (Ped player) -> int and GET_WANTED_SCORE (Ped player) -> int: nativedb names, read while
+/// No wanted level is on and logged when they change, to see whether the title's own count answers here.
+const GET_PLAYER_WANTED_LEVEL: u64 = 0xF674_0262_543A_CD06;
+const GET_WANTED_SCORE: u64 = 0xB7E0_9B74_22A0_29FE;
+/// What the two gave last (level in the high half, score in the low), to log changes only.
+static WANTED_SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
+
 unsafe fn no_wanted(game: &Game, on: bool) -> Result<(), String> {
+    if on {
+        let read = |hash: u64| -> Option<u32> {
+            game.natives.find(hash)?;
+            // SAFETY: the caller is on the title's thread; each takes the player's two slots.
+            let [p0, p1] = unsafe { game.player_ref() }.ok()?;
+            // SAFETY: as above.
+            unsafe { game.native(hash, &[p0, p1]) }.ok().map(|r| r[0] as u32)
+        };
+        let (level, score) = (read(GET_PLAYER_WANTED_LEVEL), read(GET_WANTED_SCORE));
+        let seen = u64::from(level.unwrap_or(u32::MAX)) << 32 | u64::from(score.unwrap_or(u32::MAX));
+        if WANTED_SEEN.swap(seen, Ordering::Relaxed) != seen {
+            log(&format!("no wanted level: the title says level {level:?}, score {score:?}"));
+        }
+    }
     if on && MAX_WANTED_BEFORE.load(Ordering::Relaxed) < 0 {
         // SAFETY: GET_MAX_WANTED_LEVEL takes no arguments.
         let max = unsafe { game.native(GET_MAX_WANTED_LEVEL, &[]) }?[0] as u32 as i32;
