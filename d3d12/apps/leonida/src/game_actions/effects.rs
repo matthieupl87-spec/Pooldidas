@@ -105,16 +105,6 @@ const SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x1DF5_91DA_54F2_AAC0
 /// game (02/12): the flags 0, 1, 2, 4 ... 128 one at a time left the vehicles; 0xffff took them away, without a crash.
 /// Which of its bits does it is not known.
 const CLEAR_AREA: u64 = 0x1588_2A4E_C477_D569;
-/// GET_PED_NEARBY_PEDS (Ped, Any* array, int ignore): a `guide` name. Trial: the pedestrians stay with the densities
-/// at 0 and CLEAR_AREA 0xffff (02/12), so the ones around must be found one by one. How the title lays out the array
-/// (a size first, then a reference of two slots each?) is not known: the first time No pedestrians is turned on, it is
-/// called on a buffer of [`NEARBY_SLOTS`] slots whose first slot is the room, and what it wrote is logged. Nothing is
-/// deleted yet.
-const GET_PED_NEARBY_PEDS: u64 = 0x8173_B594_DC07_0A03;
-/// The slots of the buffer given to GET_PED_NEARBY_PEDS.
-const NEARBY_SLOTS: usize = 64;
-/// Whether the nearby pedestrians were read since No pedestrians was turned on.
-static PEDS_READ: AtomicBool = AtomicBool::new(false);
 /// The flag that took the vehicles away.
 const CLEAR_FLAG: u64 = 0xFFFF;
 /// Cleared once, the vehicles came back right after, police patrols with them (02/12): while No traffic is on the
@@ -686,34 +676,6 @@ unsafe fn clear_around_player(game: &Game) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads the pedestrians around the player with GET_PED_NEARBY_PEDS into a buffer of our own and logs its slots
-/// that are not 0 (trial, to learn the array's layout).
-///
-/// # Safety
-/// On the title's thread.
-unsafe fn log_nearby_peds(game: &Game) -> Result<(), String> {
-    if game.natives.find(GET_PED_NEARBY_PEDS).is_none() {
-        log("no peds: GET_PED_NEARBY_PEDS absent");
-        return Ok(());
-    }
-    // SAFETY: forwarded from this function's contract; PLAYER_PED_ID takes no arguments.
-    let me = unsafe { game.native(PLAYER_PED_ID, &[]) }?;
-    if me[0] == 0 {
-        return Ok(());
-    }
-    let mut buf = [0u64; NEARBY_SLOTS];
-    // The room, in references, as the studio's earlier games read it; the rest of the buffer stays in bounds whatever
-    // the layout (at most half the slots, at two slots each).
-    buf[0] = (NEARBY_SLOTS as u64 - 2) / 2;
-    // SAFETY: the player's reference (two slots), a pointer to our buffer, which lives through the call, and -1 (no
-    // ped type ignored).
-    unsafe { game.native(GET_PED_NEARBY_PEDS, &[me[0], me[1], buf.as_mut_ptr() as u64, u64::MAX]) }?;
-    let seen: Vec<String> =
-        buf.iter().enumerate().filter(|(_, v)| **v != 0).map(|(i, v)| format!("[{i}]={v:#x}")).collect();
-    log(&format!("no peds: nearby peds buffer: {}", if seen.is_empty() { "all 0".into() } else { seen.join(" ") }));
-    Ok(())
-}
-
 /// Milliseconds since the first call.
 fn clock_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -723,12 +685,7 @@ fn clock_ms() -> u64 {
 unsafe fn no_peds(game: &Game, on: bool) -> Result<(), String> {
     log_world_natives(game);
     if !on {
-        PEDS_READ.store(false, Ordering::Relaxed);
         return Ok(());
-    }
-    if !PEDS_READ.swap(true, Ordering::Relaxed) {
-        // SAFETY: forwarded from this function's contract.
-        unsafe { log_nearby_peds(game) }?;
     }
     for hash in PED_DENSITY {
         // SAFETY: each takes one float, for this update.
