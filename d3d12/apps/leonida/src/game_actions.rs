@@ -85,8 +85,9 @@ pub enum Request {
     WarpSkyCam { to: [f32; 3] },
     /// Instant forward hop via `CEntity::SetPosition` (`crate::warp`).
     WarpForward(f32),
-    /// Streaming vehicle spawn for a verified model hash (`crate::vehicle_spawn`).
-    SpawnPreset { label: &'static str, hash: u64 },
+    /// Streaming vehicle spawn for a verified model hash (`crate::vehicle_spawn`), with one word of the request's
+    /// looks part set (its offset in the request, the value) or none: the tuning test.
+    SpawnPreset { label: &'static str, hash: u64, look: Option<(usize, u32)> },
     /// The player's ped set so many metres above (or below) its place in the world (GET_ENTITY_COORDS, then
     /// [`Request::Teleport`]).
     Lift(f32),
@@ -765,9 +766,9 @@ impl Game {
                 // SAFETY: on the title's thread.
                 unsafe { crate::warp::step_forward(self.base, self.size, distance) }
             }
-            Request::SpawnPreset { label, hash } => {
+            Request::SpawnPreset { label, hash, look } => {
                 // SAFETY: on the title's thread.
-                match unsafe { crate::vehicle_spawn::start(self.base, self.size, label, hash) } {
+                match unsafe { crate::vehicle_spawn::start(self.base, self.size, label, hash, look) } {
                     Ok(line) => Ok(line),
                     // The model not resolved by this path: the title's own spawn instead (it places the vehicle
                     // higher, but it is there).
@@ -1200,7 +1201,9 @@ fn available(id: &str) -> Option<Result<(), String>> {
                 .then_some(())
                 .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
         }),
-        "spawn.model" | "spawn.selected" if crate::warp::supported_build(&game.sites, game.size) => {
+        "spawn.model" | "spawn.selected" | "spawn.test_a" | "spawn.test_b"
+            if crate::warp::supported_build(&game.sites, game.size) =>
+        {
             game.ready(&[Site::PlayerPed], true)
         }
         // The title's item give built a script Task and read through a null pointer: it ended the title (2026-12-02,
@@ -1296,12 +1299,21 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 };
                 // The streaming spawn puts it on the ground in front of the player; the title's own (dropped from
                 // higher, then set on the ground) if that one cannot.
-                asked(Request::SpawnPreset { label: model, hash: model_key(model) }, format!("Spawning {name}."))
+                asked(Request::SpawnPreset { label: model, hash: model_key(model), look: None }, format!("Spawning {name}."))
             }
         }
         ("vehicle.spawn_inside", Value::Bool(on)) => {
             SPAWN_INSIDE.store(on, Ordering::Relaxed);
             Ok(Some(if on { "Spawned vehicles are entered at once." } else { "Spawned vehicles are left beside you." }.into()))
+        }
+        // Tuning test: a Futo with the game's "Monster Futo" preset (VEHICLEPRESET_FUTO_UNIQUE_MONSTER_PRESET1) in
+        // the second or the third pair of the request's looks part.
+        ("spawn.test_a" | "spawn.test_b", _) if crate::warp::supported_build(&game.sites, game.size) => {
+            let at = if id == "spawn.test_a" { 0xE0 } else { 0xE8 };
+            asked(
+                Request::SpawnPreset { label: "futo", hash: model_key("futo"), look: Some((at, 0xC783_3A34)) },
+                format!("Tuning test: a Futo with the Monster preset at +{at:#x}."),
+            )
         }
         ("spawn.model", Value::Index(idx))
             if crate::warp::supported_build(&game.sites, game.size) =>
@@ -1321,7 +1333,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             // 1.0.2.1 keys its models by MurmurHash3 of the name (model_key), not joaat. Spawned on the ground
             // in front of the player (vehicle_spawn); the title's own spawn, which drops it from higher, if not.
             asked(
-                Request::SpawnPreset { label, hash: model_key(label) },
+                Request::SpawnPreset { label, hash: model_key(label), look: None },
                 format!("Spawning {label} on the ground in front of the player."),
             )
         }

@@ -82,6 +82,10 @@ struct VehParamsBuf {
 struct PendingSpawn {
     label: &'static str,
     model_id: u32,
+    /// One word of the request's looks part (offset, value), for the tuning test. The title's script command
+    /// behind VI_CREATE_VEHICLE_ASYNC starts that part at +0xD8 with (hash, -1) pairs: the model's, then its
+    /// block's +0x18 word at +0xE0, then a list of up to seven at +0xE8..+0x118 (what they are is under test).
+    look: Option<(usize, u32)>,
     ticks: u32,
     requested: bool,
 }
@@ -114,7 +118,13 @@ pub fn active() -> bool {
 
 /// Resolves `hash` to a vehicle model ID and queues streaming + creation.
 /// Must run on the title's thread.
-pub unsafe fn start(base: usize, size: usize, label: &'static str, hash: u64) -> Result<String, String> {
+pub unsafe fn start(
+    base: usize,
+    size: usize,
+    label: &'static str,
+    hash: u64,
+    look: Option<(usize, u32)>,
+) -> Result<String, String> {
     if size < MIN_IMAGE_SIZE {
         return Err("unsupported executable image size".to_owned());
     }
@@ -150,6 +160,7 @@ pub unsafe fn start(base: usize, size: usize, label: &'static str, hash: u64) ->
     *guard = Some(PendingSpawn {
         label,
         model_id,
+        look,
         ticks: 0,
         requested: false,
     });
@@ -340,6 +351,9 @@ unsafe fn create_vehicle(base: usize, size: usize, spawn: &PendingSpawn) -> Stri
         *p.add(0x6C5) = 1;
         *p.add(0x6E0) = 0x16;
         *(p.add(0x730) as *mut u16) = 0x10;
+        if let Some((at, value)) = spawn.look.filter(|&(at, _)| (0xD8..0x120).contains(&at) && at % 8 == 0) {
+            *(p.add(at) as *mut u32) = value;
+        }
     }
 
     let mut ok = VehCallback { words: [0; 4] };
@@ -366,8 +380,8 @@ unsafe fn create_vehicle(base: usize, size: usize, spawn: &PendingSpawn) -> Stri
 
     if request_id >= 0 {
         format!(
-            "spawned {} at ({world_x:.1}, {world_y:.1}, {world_z:.1}) request={request_id}",
-            spawn.label
+            "spawned {} (look {:x?}) at ({world_x:.1}, {world_y:.1}, {world_z:.1}) request={request_id}",
+            spawn.label, spawn.look
         )
     } else {
         format!("failed to spawn {} (request={request_id})", spawn.label)
@@ -425,6 +439,6 @@ mod tests {
     #[test]
     fn rejects_small_image_size() {
         // SAFETY: rejected before any memory dereference.
-        assert!(unsafe { start(0x1000, 0x1000, "Banshee", 0xC1E9_08D2) }.is_err());
+        assert!(unsafe { start(0x1000, 0x1000, "Banshee", 0xC1E9_08D2, None) }.is_err());
     }
 }
