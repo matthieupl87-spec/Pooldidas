@@ -205,6 +205,7 @@ pub fn pages() -> Vec<Page> {
             action("vehicle.fix_tyres", "Fix tyres", "Mend the current vehicle's burst tyres."),
             toggle("vehicle.tyres", "Bulletproof tyres", "The current vehicle's tyres cannot burst."),
             toggle("vehicle.lights", "Unbreakable lights", "The current vehicle's lights cannot break."),
+            action("vehicle.tracker", "Remove tracker (trial)", "Trial: looks for the current vehicle's GPS tracker and tries to take it off. Writes what it finds to the log."),
             toggle("vehicle.mine", "My vehicle", "The vehicle you are in is yours: not stolen, the police do not come for it."),
             action(
                 "vehicle.flip",

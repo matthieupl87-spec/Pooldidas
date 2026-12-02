@@ -856,7 +856,7 @@ impl Game {
         let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
         let mine = if self.natives.find(GET_VEHICLE_PED_IS_USING).is_some() {
             // SAFETY: as above; GET_VEHICLE_PED_IS_USING with the ped's two slots (0 when on foot).
-            unsafe { self.native(GET_VEHICLE_PED_IS_USING, &[me[0], me[1]]) }?
+            unsafe { self.native(GET_VEHICLE_PED_IS_USING, &[me[0], me[1], 0]) }?
         } else {
             [0; 4]
         };

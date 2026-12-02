@@ -210,8 +210,13 @@ static TOGGLES: [Toggle; 15] = [
     },
 ];
 
-static ACTIONS: [Action; 8] = [
+static ACTIONS: [Action; 9] = [
     Action { id: "weapons.all", natives: &[PLAYER_PED_ID, VI_GIVE_ITEM_TO_PED_ASYNC], run: give_weapon_set },
+    Action {
+        id: "vehicle.tracker",
+        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, TRACKER_QUERY, TRACKER_SET_A, TRACKER_SET_B],
+        run: tracker,
+    },
     Action { id: "vehicle.repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FIXED], run: repair },
     Action { id: "vehicle.fix_tyres", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_TYRE_FIXED], run: fix_tyres },
     Action { id: "vehicle.snapshot", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING], run: snapshot },
@@ -418,9 +423,66 @@ unsafe fn fast_run(game: &Game, on: bool) -> Result<(), String> {
     unsafe { game.on_player(SET_PED_MOVE_RATE_OVERRIDE, &[float(if on { FAST_RUN_RATE } else { 1.0 })]) }
 }
 
+/// SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED (Vehicle, BOOL), SET_ENTITY_CAN_BE_DAMAGED (Entity, BOOL) and SET_VEHICLE_STRONG
+/// (Vehicle, BOOL): nativedb names, given too when the title has them, so the body does not dent or lose parts.
+const SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED: u64 = 0x17EE_ABE3_B407_ECE5;
+const SET_ENTITY_CAN_BE_DAMAGED: u64 = 0x46F1_79E0_F2F9_2ADD;
+const SET_VEHICLE_STRONG: u64 = 0x3607_7FC2_54CE_AAEA;
+
 unsafe fn vehicle_god(game: &Game, on: bool) -> Result<(), String> {
     // SAFETY: SET_ENTITY_INVINCIBLE takes the vehicle and a BOOL.
-    unsafe { game.on_vehicle(SET_ENTITY_INVINCIBLE, &[u64::from(on)]) }
+    unsafe { game.on_vehicle(SET_ENTITY_INVINCIBLE, &[u64::from(on)]) }?;
+    for (hash, value) in [(SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED, !on), (SET_ENTITY_CAN_BE_DAMAGED, !on), (SET_VEHICLE_STRONG, on)] {
+        if game.natives.find(hash).is_some() {
+            // SAFETY: each takes the vehicle and a BOOL.
+            unsafe { game.on_vehicle(hash, &[u64::from(value)]) }?;
+        }
+    }
+    Ok(())
+}
+
+/// Natives the title's scripts call with a vehicle and a tracker kind (`integrated_tracker`, `tracker`,
+/// `advanced_tracker`, `military_tracker`, joaat): unnamed in nativedb. `_0x5F92584040AFFA8B` returns an int (has
+/// it?), the two others are void (add / remove, which is which not known yet).
+const TRACKER_QUERY: u64 = 0x5F92_5840_40AF_FA8B;
+const TRACKER_SET_A: u64 = 0xBAF4_5734_DD93_7C4E;
+const TRACKER_SET_B: u64 = 0xF8D9_720A_B963_3C40;
+const TRACKER_KINDS: [&str; 5] = ["integrated_tracker", "tracker", "advanced_tracker", "military_tracker", "aircraft_tracker"];
+
+/// The current vehicle's answer to [`TRACKER_QUERY`] for each tracker kind.
+unsafe fn tracker_state(game: &Game, car: [u64; 2]) -> Result<Vec<u32>, String> {
+    TRACKER_KINDS
+        .iter()
+        .map(|kind| {
+            // SAFETY: the vehicle's two slots, then an int.
+            unsafe { game.native(TRACKER_QUERY, &[car[0], car[1], u64::from(joaat(kind))]) }.map(|r| r[0] as u32)
+        })
+        .collect()
+}
+
+/// Trial: asks the current vehicle which trackers it has, then gives each kind it has to one of the two unnamed
+/// setters with 0, and asks again, logging each step; then the other setter if the first changed nothing.
+unsafe fn tracker(game: &Game) -> Result<String, String> {
+    // SAFETY: forwarded from this function's contract.
+    let car = unsafe { game.vehicle_ref() }?;
+    // SAFETY: as above.
+    let before = unsafe { tracker_state(game, car) }?;
+    let mut line = format!("tracker kinds {TRACKER_KINDS:?}: before {before:?}");
+    for setter in [TRACKER_SET_B, TRACKER_SET_A] {
+        for (kind, &had) in TRACKER_KINDS.iter().zip(&before) {
+            if had != 0 {
+                // SAFETY: the vehicle's two slots, then an int.
+                unsafe { game.native(setter, &[car[0], car[1], u64::from(joaat(kind))]) }?;
+            }
+        }
+        // SAFETY: as above.
+        let after = unsafe { tracker_state(game, car) }?;
+        line += &format!("; after {setter:#018x}: {after:?}");
+        if after != before {
+            break;
+        }
+    }
+    Ok(line)
 }
 
 unsafe fn boost(game: &Game, on: bool) -> Result<(), String> {
