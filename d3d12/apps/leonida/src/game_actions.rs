@@ -1104,7 +1104,9 @@ fn available(id: &str) -> Option<Result<(), String>> {
         "spawn.model" | "spawn.selected" if crate::warp::supported_build(&game.sites, game.size) => {
             game.ready(&[Site::PlayerPed], true)
         }
-        "weapons.set" => return effects::available(game, "weapons.all"),
+        // The title's item give built a script Task and read through a null pointer: it ended the title (2026-12-02,
+        // as it did for scripthook-vi's trainer). Giving needs the call made from a script thread's context.
+        "weapons.set" | "weapons.all" => Err("Not yet: the game's item give ends the title when called from here (it needs a script's context).".to_owned()),
         id if SPAWNS.contains(&id) => {
             if crate::warp::supported_build(&game.sites, game.size) {
                 Err("Use Vehicle model + Spawn selected above; category presets are not mapped yet.".to_owned())
