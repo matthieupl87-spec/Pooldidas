@@ -105,6 +105,16 @@ const SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x1DF5_91DA_54F2_AAC0
 /// game (02/12): the flags 0, 1, 2, 4 ... 128 one at a time left the vehicles; 0xffff took them away, without a crash.
 /// Which of its bits does it is not known.
 const CLEAR_AREA: u64 = 0x1588_2A4E_C477_D569;
+/// The clearing took away a vehicle the player had just spawned (02/12). After a spawn it waits, up to
+/// [`SPAWN_KEEP_MS`], until the player is in a vehicle other than the one they were in at the spawn; and the vehicle
+/// the player is in is made a mission entity (SET_ENTITY_AS_MISSION_ENTITY (Entity, BOOL, BOOL): a `guide` name;
+/// the studio's earlier games leave those to CLEAR_AREA), once per vehicle, before the area is cleared (trial).
+const SET_ENTITY_AS_MISSION_ENTITY: u64 = 0xF7D1_A791_23E6_3D77;
+const SPAWN_KEEP_MS: u64 = 180_000;
+/// After a spawn: until when the clearing waits ([`clock_ms`]), and the vehicle the player was in then.
+static CLEAR_WAIT: std::sync::Mutex<Option<(u64, Option<[u64; 2]>)>> = std::sync::Mutex::new(None);
+/// The last vehicle made a mission entity.
+static KEPT_CAR: std::sync::Mutex<Option<[u64; 2]>> = std::sync::Mutex::new(None);
 /// The flag that took the vehicles away.
 const CLEAR_FLAG: u64 = 0xFFFF;
 /// Cleared once, the vehicles came back right after, police patrols with them (02/12): while No traffic is on the
@@ -528,6 +538,7 @@ const TRACKER_EVERY: u64 = 15;
 pub(super) unsafe fn spawned(game: &Game, frame: u64) {
     // SAFETY: forwarded from this function's contract.
     let was_in = unsafe { game.vehicle_ref() }.ok();
+    *CLEAR_WAIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((clock_ms() + SPAWN_KEEP_MS, was_in));
     *TRACKER_AFTER_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((frame + TRACKER_WAIT, was_in));
 }
 
@@ -635,6 +646,10 @@ unsafe fn no_traffic(game: &Game, on: bool) -> Result<(), String> {
         return Ok(());
     }
     let now = clock_ms();
+    // SAFETY: forwarded from this function's contract.
+    if unsafe { keep_players_car(game, now) } {
+        return Ok(());
+    }
     let last = LAST_CLEAR_MS.load(Ordering::Relaxed);
     if last == u64::MAX || now.saturating_sub(last) >= CLEAR_EVERY_MS {
         LAST_CLEAR_MS.store(now, Ordering::Relaxed);
@@ -674,6 +689,34 @@ unsafe fn clear_around_player(game: &Game) -> Result<(), String> {
         log(&format!("no traffic: clear area no. {n}, {CLEAR_RADIUS} m around {x:.1} {y:.1} {z:.1}, flag {CLEAR_FLAG:#x}"));
     }
     Ok(())
+}
+
+/// Keeps the player's vehicle from No traffic's clearing: the vehicle the player is in made a mission entity once;
+/// true while the clearing must wait for a spawned vehicle the player is not in yet (see [`CLEAR_WAIT`]).
+///
+/// # Safety
+/// On the title's thread.
+unsafe fn keep_players_car(game: &Game, now: u64) -> bool {
+    // SAFETY: forwarded from this function's contract.
+    let car = unsafe { game.vehicle_ref() }.ok();
+    let mut wait = CLEAR_WAIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((until, was_in)) = *wait {
+        if now > until || car.is_some_and(|c| Some(c) != was_in) {
+            *wait = None;
+        }
+    }
+    let waiting = wait.is_some();
+    drop(wait);
+    if let Some(car) = car {
+        let mut kept = KEPT_CAR.lock().unwrap_or_else(|e| e.into_inner());
+        if *kept != Some(car) {
+            *kept = Some(car);
+            // SAFETY: SET_ENTITY_AS_MISSION_ENTITY with the vehicle's reference (two slots) and two BOOLs.
+            let r = unsafe { native_if_found(game, SET_ENTITY_AS_MISSION_ENTITY, &[car[0], car[1], 1, 1]) };
+            log(&format!("no traffic: the player's vehicle {:#x} {:#x} made a mission entity: {r:?}", car[0], car[1]));
+        }
+    }
+    waiting
 }
 
 /// Milliseconds since the first call.
