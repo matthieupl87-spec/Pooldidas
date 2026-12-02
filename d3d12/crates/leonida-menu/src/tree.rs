@@ -42,22 +42,24 @@ const WEATHERS: [&str; 9] = [
     "Windy",
 ];
 
-/// Sets of weapons the title's own missions give (their loadouts), in the order of `WEAPON_SETS` in the game actions.
-const WEAPON_SETS: [&str; 14] = [
-    "Pistol",
-    "Military pistol",
-    "Compact revolver",
-    "Micro SMG",
-    "Tactical SMG",
-    "Pump shotgun",
-    "Assault rifle",
-    "Carbine",
-    "SWAT rifle",
-    "Sniper",
-    "Rocket launcher",
-    "SWAT kit",
-    "Bat",
-    "Machete",
+/// Weapons, in the order of `WEAPONS` in the game actions.
+const WEAPON_SETS: [&str; 16] = [
+    "Klose K17 (pistol)",
+    "Girardi ES9 (pistol)",
+    "Scorpio Nipper .38",
+    "Wortham W-10 (micro SMG)",
+    "Vom Feuer VF5 (SMG)",
+    "Schlamm DW-9 (SMG)",
+    "Moreland 850 (shotgun)",
+    "Longshot (shotgun)",
+    "Kozlov KZ-59 (rifle)",
+    "Duke 556 (carbine)",
+    "Goodwin LMG 6",
+    "Fairview FF-50 (sniper)",
+    "Frag grenade",
+    "Molotov",
+    "Baseball bat",
+    "Hunting knife",
 ];
 
 const SPAWN_MODELS: [&str; 8] = [
@@ -270,14 +272,14 @@ pub fn pages() -> Vec<Page> {
         items: vec![
             Item::new(
                 "weapons.set",
-                "Weapon set",
-                "Use Left and Right to pick a set of weapons the game's missions give, then choose Give weapon set.",
+                "Weapon",
+                "Use Left and Right to pick a weapon, then choose Give weapon.",
                 Kind::Choice(&WEAPON_SETS),
             ),
             action(
                 "weapons.all",
-                "Give weapon set",
-                "The set chosen above; it replaces the weapons carried, and they arrive after a few seconds.",
+                "Give weapon (experimental)",
+                "The weapon chosen above, put in the inventory by the game's own item give. Experimental: it may end the game.",
             ),
             toggle(
                 "weapons.infinite_ammo",

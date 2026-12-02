@@ -16,31 +16,37 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::{Game, PLAYER_PED_ID, SET_ENTITY_INVINCIBLE, log};
 
-/// _GIVE_WEAPON_COLLECTION_TO_PED (Ped, Hash collection, Hash kind): a `guide` name; the kind the scripts pass is
-/// the `joaat` of "loadout". Seen in the title by scripthook-vi's trainer: the collection replaces the ped's weapons.
-const GIVE_WEAPON_COLLECTION_TO_PED: u64 = 0x338D_A2FB_7665_FB50;
-const LOADOUT: u32 = 0x0665_32DD;
-/// Loadouts the title's mission scripts give (names from the native database's `loadouts.tsv`, CC BY 4.0, all seen
-/// in scripts; the cheat-named ones there come from a word list and no script uses them), in the menu's order.
-const WEAPON_SET_NAMES: [&str; 14] = [
-    "LO_MISSION_DEFAULT_PISTOL",
-    "LO_MILITARY_PISTOL",
-    "LO_MISSION_DEFAULT_REVOLVER_COMPACT",
-    "LO_MISSION_DEFAULT_SMG_MICRO",
-    "LO_MISSION_DEFAULT_SMG_TACTICAL",
-    "LO_MISSION_DEFAULT_SHOTGUN_PUMP",
-    "LO_MISSION_DEFAULT_ASSAULT",
-    "LO_MISSION_DEFAULT_CARBINE",
-    "LO_BAN_FINAL_SWAT_RIFLE",
-    "LO_COA_SHIP_SNIPER",
-    "LO_COA_HELIS_ROCKET",
-    "LO_SWAT",
-    "LO_MELEE_BAT_EQUIPPED",
-    "LO_AG_TSS_MACHETE",
+/// VI_GIVE_ITEM_TO_PED_ASYNC (Ped, item block, cancel token, task type) -> task: the title's item give. The block is
+/// the six cells scripts fill (item `joaat` +0x10, count +0x18, -1 +0x1C, reason DEFAULT +0x24, flag +0x28), given
+/// as six arguments, then no cancel token and the Task type the async natives take last; per scripthook-vi's notes
+/// (a layout, not code), and called there from a worker thread it ended the title. Here it runs on the title's thread.
+const VI_GIVE_ITEM_TO_PED_ASYNC: u64 = 0xF6B9_0B9A_3B4F_8493;
+const TASK_TYPE: u64 = 0x8000_002E;
+/// `joaat` of "DEFAULT", the reason scripts give.
+const REASON_DEFAULT: u64 = 0xE4DF_46D5;
+/// The weapons' items (WEAPONSPEC_..._DEFAULT, names from the native database's `weapons.tsv`, CC BY 4.0), in the
+/// menu's order.
+const WEAPON_SET_NAMES: [&str; 16] = [
+    "WEAPONSPEC_PISTOL_POLYMER_DEFAULT",
+    "WEAPONSPEC_PISTOL_MILITARY_DEFAULT",
+    "WEAPONSPEC_PISTOL_CIVILIAN_DEFAULT",
+    "WEAPONSPEC_SMG_MICRO_DEFAULT",
+    "WEAPONSPEC_SMG_COMPACT_DEFAULT",
+    "WEAPONSPEC_SMG_COMBATPDW_DEFAULT",
+    "WEAPONSPEC_SHOTGUN_PUMPACTION_DEFAULT",
+    "WEAPONSPEC_SHOTGUN_DOUBLE_DEFAULT",
+    "WEAPONSPEC_AUTORIFLE_ASSAULT_DEFAULT",
+    "WEAPONSPEC_AUTORIFLE_CARBINE_DEFAULT",
+    "WEAPONSPEC_HEAVY_GPMG_DEFAULT",
+    "WEAPONSPEC_SNIPER_HEAVY_DEFAULT",
+    "WEAPONSPEC_THROWN_GRENADE_DEFAULT",
+    "WEAPONSPEC_THROWN_MOLOTOV_DEFAULT",
+    "WEAPONSPEC_MELEE_BAT_DEFAULT",
+    "WEAPONSPEC_MELEE_KNIFE_DEFAULT",
 ];
 /// Their `joaat` (checked in the tests).
-const WEAPON_SETS: [u32; 14] = [
-    0x8DB3_5C42, 0x56DB_2FB0, 0x4BD7_8A34, 0xD8EB_8674, 0x6484_B32E, 0x2EB5_FE5B, 0xB718_0766, 0x17F4_910C, 0x93FD_DD81, 0x4995_C90B, 0x232C_F73F, 0xF2B9_74F6, 0xB8E2_9F0E, 0x8594_97C4,
+const WEAPON_SETS: [u32; 16] = [
+    0x5875_B5DC, 0x362C_337E, 0xA0F6_D6A7, 0x241C_85A2, 0x9B87_7501, 0x42A2_194A, 0xF238_661C, 0x6EE1_85AC, 0x5DD5_E66D, 0x298D_4E30, 0xF2FB_85F4, 0xF6F0_83A9, 0xC24E_18BF, 0x517A_B3F0, 0x29E4_8687, 0x6B99_2EEE,
 ];
 /// The set the menu's Weapon set shows.
 static WEAPON_SET: AtomicUsize = AtomicUsize::new(0);
@@ -151,7 +157,7 @@ static TOGGLES: [Toggle; 11] = [
 ];
 
 static ACTIONS: [Action; 4] = [
-    Action { id: "weapons.all", natives: &[PLAYER_PED_ID, GIVE_WEAPON_COLLECTION_TO_PED], run: give_weapon_set },
+    Action { id: "weapons.all", natives: &[PLAYER_PED_ID, VI_GIVE_ITEM_TO_PED_ASYNC], run: give_weapon_set },
     Action { id: "vehicle.repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FIXED], run: repair },
     Action { id: "vehicle.clean", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DIRT_LEVEL], run: clean },
     Action {
@@ -410,10 +416,13 @@ unsafe fn moon_gravity(game: &Game, on: bool) -> Result<(), String> {
 
 unsafe fn give_weapon_set(game: &Game) -> Result<String, String> {
     let index = weapon_set();
-    let set = *WEAPON_SETS.get(index).ok_or("no such weapon set")?;
-    // SAFETY: _GIVE_WEAPON_COLLECTION_TO_PED takes the ped and two 32-bit hashes, one slot each.
-    unsafe { game.on_player(GIVE_WEAPON_COLLECTION_TO_PED, &[u64::from(set), u64::from(LOADOUT)]) }?;
-    Ok(format!("weapon set {} ({set:#010x}) given", WEAPON_SET_NAMES[index]))
+    let item = u64::from(*WEAPON_SETS.get(index).ok_or("no such weapon")?);
+    let block = [0, 0, item, 1 | (0xFFFF_FFFF << 32), REASON_DEFAULT << 32, 1];
+    let mut args = block.to_vec();
+    args.extend([0, TASK_TYPE]);
+    // SAFETY: the item give takes the ped, the six cells of the item block, a cancel token and the Task type.
+    unsafe { game.on_player(VI_GIVE_ITEM_TO_PED_ASYNC, &args) }?;
+    Ok(format!("{} ({item:#010x}) asked of the title's item give", WEAPON_SET_NAMES[index]))
 }
 
 unsafe fn repair(game: &Game) -> Result<String, String> {
@@ -458,7 +467,6 @@ mod tests {
         for (name, hash) in WEAPON_SET_NAMES.iter().zip(WEAPON_SETS) {
             assert_eq!(super::super::joaat(name), hash, "{name}");
         }
-        assert_eq!(super::super::joaat("loadout"), LOADOUT);
         let pages = leonida_menu::tree::pages();
         let set = pages.iter().flat_map(|p| &p.items).find(|item| item.id == "weapons.set").map(|item| item.kind.clone());
         assert!(matches!(set, Some(leonida_menu::model::Kind::Choice(c)) if c.len() == WEAPON_SETS.len()));
