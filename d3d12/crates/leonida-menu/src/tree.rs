@@ -42,6 +42,12 @@ const WEATHERS: [&str; 9] = [
     "Windy",
 ];
 
+/// The title's own cheat sets of weapons, in the order of `WEAPON_SETS` in the game actions.
+const WEAPON_SETS: [&str; 14] = [
+    "Basic", "Heavy", "Stealth", "Gunslinger", "Cheat set 0", "Cheat set 1", "Cheat set 2", "Cheat set 3",
+    "Cheat set 4", "Cheat set 5", "Cheat set 6", "Cheat set 7", "Cheat set 8", "Cheat set 9",
+];
+
 const SPAWN_MODELS: [&str; 8] = [
     "Banshee",
     "Thrax",
@@ -250,10 +256,16 @@ pub fn pages() -> Vec<Page> {
     pages[WEAPONS] = Page {
         title: "Weapons",
         items: vec![
+            Item::new(
+                "weapons.set",
+                "Weapon set",
+                "Use Left and Right to pick one of the game's own cheat sets of weapons, then choose Give weapon set.",
+                Kind::Choice(&WEAPON_SETS),
+            ),
             action(
                 "weapons.all",
-                "Get all weapons",
-                "Every weapon, with ammunition.",
+                "Give weapon set",
+                "The set chosen above; it replaces the weapons carried, and they arrive after a few seconds.",
             ),
             toggle(
                 "weapons.infinite_ammo",

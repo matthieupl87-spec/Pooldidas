@@ -12,9 +12,34 @@
 //! update; the rest are given again now and then, since a ped or a vehicle made anew (after a death, a switch of
 //! character, another car) does not carry them. A toggle whose subject is missing (no vehicle) waits quietly.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::{Game, PLAYER_PED_ID, SET_ENTITY_INVINCIBLE, log};
+
+/// _GIVE_WEAPON_COLLECTION_TO_PED (Ped, Hash collection, Hash kind): a `guide` name; the kind the scripts pass is
+/// the `joaat` of "loadout". Seen in the title by scripthook-vi's trainer: the collection replaces the ped's weapons.
+const GIVE_WEAPON_COLLECTION_TO_PED: u64 = 0x338D_A2FB_7665_FB50;
+const LOADOUT: u32 = 0x0665_32DD;
+/// The title's cheat collections, `joaat` of LOADOUT_CHEAT_BASIC_WEAPONS, _HEAVY_, _STEALTH_, _GUNSLINGER_ and
+/// LOADOUT_CHEAT_SP_0 to _9 (names from the native database's `loadouts.tsv`, CC BY 4.0; checked in the tests),
+/// in the menu's order.
+const WEAPON_SETS: [u32; 14] = [
+    0xFCAF_BFAA, 0x487F_AADF, 0xDCEF_21B9, 0x8FC3_EC57, 0x9C9C_61DB, 0x9262_4D67, 0x74AC_91FC, 0xE9F5_7C98,
+    0xD7C4_D837, 0xBF89_A7C1, 0xAD5E_036A, 0x2320_EEEE, 0x0670_B58E, 0xF443_1133,
+];
+/// The set the menu's Weapon set shows.
+static WEAPON_SET: AtomicUsize = AtomicUsize::new(0);
+
+/// The menu's Weapon set: its index now, or a new one.
+pub(super) fn weapon_set() -> usize {
+    WEAPON_SET.load(Ordering::Relaxed)
+}
+pub(super) fn choose_weapon_set(index: usize) -> Option<String> {
+    (index < WEAPON_SETS.len()).then(|| {
+        WEAPON_SET.store(index, Ordering::Relaxed);
+        format!("Weapon set {index} chosen.")
+    })
+}
 
 /// SET_ENTITY_VISIBLE (Entity, BOOL): corroborated.
 const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
@@ -101,7 +126,7 @@ static TOGGLES: [Toggle; 11] = [
     Toggle { id: "weapons.no_reload", natives: &[PLAYER_PED_ID, SET_PED_INFINITE_AMMO_CLIP], keep: Keep::Every(60), set: no_reload },
     Toggle {
         id: "weapons.infinite_ammo",
-        natives: &[PLAYER_PED_ID, REFILL_AMMO_IN_CURRENT_PED_WEAPON],
+        natives: &[PLAYER_PED_ID, SET_PED_INFINITE_AMMO_CLIP],
         keep: Keep::Every(15),
         set: infinite_ammo,
     },
@@ -110,7 +135,8 @@ static TOGGLES: [Toggle; 11] = [
     Toggle { id: "world.no_police", natives: &[SET_CREATE_RANDOM_COPS], keep: Keep::OnChange, set: no_police },
 ];
 
-static ACTIONS: [Action; 3] = [
+static ACTIONS: [Action; 4] = [
+    Action { id: "weapons.all", natives: &[PLAYER_PED_ID, GIVE_WEAPON_COLLECTION_TO_PED], run: give_weapon_set },
     Action { id: "vehicle.repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FIXED], run: repair },
     Action { id: "vehicle.clean", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DIRT_LEVEL], run: clean },
     Action {
@@ -324,11 +350,15 @@ unsafe fn no_reload(game: &Game, on: bool) -> Result<(), String> {
 }
 
 unsafe fn infinite_ammo(game: &Game, on: bool) -> Result<(), String> {
-    if !on {
-        return Ok(());
+    // The refill alone did nothing in the title (2026-12-02): its ammunition is kept elsewhere. A clip that never
+    // empties never draws on the reserve, so the ammunition does not go down; the refill is still asked, when there.
+    // SAFETY: SET_PED_INFINITE_AMMO_CLIP takes the ped and a BOOL.
+    unsafe { game.on_player(SET_PED_INFINITE_AMMO_CLIP, &[u64::from(on)]) }?;
+    if on && game.natives.find(REFILL_AMMO_IN_CURRENT_PED_WEAPON).is_some() {
+        // SAFETY: _REFILL_AMMO_IN_CURRENT_PED_WEAPON takes the ped.
+        let _ = unsafe { game.on_player(REFILL_AMMO_IN_CURRENT_PED_WEAPON, &[]) };
     }
-    // SAFETY: _REFILL_AMMO_IN_CURRENT_PED_WEAPON takes the ped.
-    unsafe { game.on_player(REFILL_AMMO_IN_CURRENT_PED_WEAPON, &[]) }
+    Ok(())
 }
 
 unsafe fn no_traffic(game: &Game, on: bool) -> Result<(), String> {
@@ -361,6 +391,14 @@ unsafe fn no_police(game: &Game, on: bool) -> Result<(), String> {
 unsafe fn moon_gravity(game: &Game, on: bool) -> Result<(), String> {
     // SAFETY: SET_GRAVITY_LEVEL takes an int.
     unsafe { game.native(SET_GRAVITY_LEVEL, &[u64::from(on)]) }.map(|_| ())
+}
+
+unsafe fn give_weapon_set(game: &Game) -> Result<String, String> {
+    let index = weapon_set();
+    let set = *WEAPON_SETS.get(index).ok_or("no such weapon set")?;
+    // SAFETY: _GIVE_WEAPON_COLLECTION_TO_PED takes the ped and two 32-bit hashes, one slot each.
+    unsafe { game.on_player(GIVE_WEAPON_COLLECTION_TO_PED, &[u64::from(set), u64::from(LOADOUT)]) }?;
+    Ok(format!("weapon set {index} ({set:#010x}) given"))
 }
 
 unsafe fn repair(game: &Game) -> Result<String, String> {
@@ -398,6 +436,21 @@ mod tests {
         for a in &ACTIONS {
             assert!(matches!(kind(a.id), Some(leonida_menu::model::Kind::Action)), "{} is not an action of the menu", a.id);
         }
+    }
+
+    #[test]
+    fn weapon_sets_are_the_joaat_of_their_names() {
+        let names = ["BASIC_WEAPONS", "HEAVY_WEAPONS", "STEALTH_WEAPONS", "GUNSLINGER_WEAPONS"]
+            .map(|n| format!("LOADOUT_CHEAT_{n}"))
+            .into_iter()
+            .chain((0..10).map(|n| format!("LOADOUT_CHEAT_SP_{n}")));
+        for (name, hash) in names.zip(WEAPON_SETS) {
+            assert_eq!(super::super::joaat(&name), hash, "{name}");
+        }
+        assert_eq!(super::super::joaat("loadout"), LOADOUT);
+        let pages = leonida_menu::tree::pages();
+        let set = pages.iter().flat_map(|p| &p.items).find(|item| item.id == "weapons.set").map(|item| item.kind.clone());
+        assert!(matches!(set, Some(leonida_menu::model::Kind::Choice(c)) if c.len() == WEAPON_SETS.len()));
     }
 
     #[test]

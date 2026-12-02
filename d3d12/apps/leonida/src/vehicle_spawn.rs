@@ -35,6 +35,8 @@ const FN_VEH_PARAMS_CLEANUP_B: usize = 0x04D9_C130;
 const FN_VEH_PARAMS_CLEANUP_C: usize = 0x0522_4170;
 
 const MIN_IMAGE_SIZE: usize = G_LOCAL_PLAYER_PED + 8;
+/// How far above the probed ground a spawned vehicle's origin is set (metres): a short settle onto its wheels.
+const SPAWN_ABOVE_GROUND: f32 = 0.8;
 /// Cap on `count * stride` when scanning `G_MODEL_ARRAY` to prevent OOM on corrupt reads.
 const MAX_MODEL_ARRAY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -112,7 +114,7 @@ pub fn active() -> bool {
 
 /// Resolves `hash` to a vehicle model ID and queues streaming + creation.
 /// Must run on the title's thread.
-pub unsafe fn start(base: usize, size: usize, label: &'static str, hash: u32) -> Result<String, String> {
+pub unsafe fn start(base: usize, size: usize, label: &'static str, hash: u64) -> Result<String, String> {
     if size < MIN_IMAGE_SIZE {
         return Err("unsupported executable image size".to_owned());
     }
@@ -127,18 +129,18 @@ pub unsafe fn start(base: usize, size: usize, label: &'static str, hash: u32) ->
         unsafe { std::mem::transmute(base + FN_IS_VEHICLE_MODEL) };
 
     let mut model_id: u32 = 0x3F_FFFF;
-    let info = unsafe { get_from_hash(u64::from(hash), &mut model_id, 0) };
+    let info = unsafe { get_from_hash(hash, &mut model_id, 0) };
     let mut model_id = model_id & 0x3F_FFFF;
     let mut found = !info.is_null() && model_id != 0x3F_FFFF;
-    if !found && let Some(id) = model_info_for_hash(base, hash) {
+    if !found && let Some(id) = u32::try_from(hash).ok().and_then(|h| model_info_for_hash(base, h)) {
         model_id = id;
         found = true;
     }
     if !found {
-        return Err(format!("vehicle model {label} ({hash:#010x}) not found"));
+        return Err(format!("vehicle model {label} ({hash:#x}) not found"));
     }
     if unsafe { is_vehicle(model_id) } == 0 {
-        return Err(format!("{label} ({hash:#010x}) is not a vehicle"));
+        return Err(format!("{label} ({hash:#x}) is not a vehicle"));
     }
 
     let mut guard = pending().lock().unwrap_or_else(|e| e.into_inner());
@@ -260,13 +262,13 @@ pub unsafe fn tick(base: usize, size: usize) -> Option<String> {
         return None;
     }
 
-    let result = unsafe { create_vehicle(base, &spawn) };
+    let result = unsafe { create_vehicle(base, size, &spawn) };
     *pending().lock().unwrap_or_else(|e| e.into_inner()) = None;
     ACTIVE.store(false, Ordering::Release);
     Some(result)
 }
 
-unsafe fn create_vehicle(base: usize, spawn: &PendingSpawn) -> String {
+unsafe fn create_vehicle(base: usize, size: usize, spawn: &PendingSpawn) -> String {
     let Some(ped) = mem::read_u64(base + G_LOCAL_PLAYER_PED).map(|v| v as usize) else {
         return "spawn: player global unreadable".to_owned();
     };
@@ -289,7 +291,14 @@ unsafe fn create_vehicle(base: usize, spawn: &PendingSpawn) -> String {
 
     let world_x = px + dfx * 6.5;
     let world_y = py + dfy * 6.5;
-    let world_z = pz + 0.35;
+    // The ground under the spot, as the title finds it, when it is near the player's height (not a roof or a
+    // bridge far above or below); the vehicle's origin set a little above it so it settles on its wheels.
+    // Otherwise just above the player's own height, as before.
+    // SAFETY: on the title's thread (tick's contract).
+    let world_z = match unsafe { warp::ground_z(base, size, world_x, world_y) } {
+        Some(ground) if ground > pz - 4.0 && ground < pz + 2.0 => ground + SPAWN_ABOVE_GROUND,
+        _ => pz + 0.35,
+    };
     if !(world_x.is_finite() && world_y.is_finite() && world_z.is_finite()) {
         return "spawn: computed coordinates are not finite".to_owned();
     }

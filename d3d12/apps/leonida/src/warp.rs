@@ -220,7 +220,7 @@ unsafe fn set_position(base: usize, size: usize, entity: usize, pos: [f32; 3]) -
 
 /// Probes ground Z at `(x, y)` via the title's WorldProbe helper.
 /// Must run on the title's thread.
-unsafe fn ground_z(base: usize, size: usize, x: f32, y: f32) -> Option<f32> {
+pub(crate) unsafe fn ground_z(base: usize, size: usize, x: f32, y: f32) -> Option<f32> {
     if size < MIN_IMAGE_SIZE {
         return None;
     }

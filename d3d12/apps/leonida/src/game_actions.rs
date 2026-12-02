@@ -85,7 +85,7 @@ pub enum Request {
     /// Instant forward hop via `CEntity::SetPosition` (`crate::warp`).
     WarpForward(f32),
     /// Streaming vehicle spawn for a verified model hash (`crate::vehicle_spawn`).
-    SpawnPreset { label: &'static str, hash: u32 },
+    SpawnPreset { label: &'static str, hash: u64 },
     /// The player's ped set so many metres above (or below) its place in the world (GET_ENTITY_COORDS, then
     /// [`Request::Teleport`]).
     Lift(f32),
@@ -745,7 +745,16 @@ impl Game {
             }
             Request::SpawnPreset { label, hash } => {
                 // SAFETY: on the title's thread.
-                unsafe { crate::vehicle_spawn::start(self.base, self.size, label, hash) }
+                match unsafe { crate::vehicle_spawn::start(self.base, self.size, label, hash) } {
+                    Ok(line) => Ok(line),
+                    // The model not resolved by this path: the title's own spawn instead (it places the vehicle
+                    // higher, but it is there).
+                    Err(why) if why.contains("not found") || why.contains("not a vehicle") => {
+                        // SAFETY: forwarded from this function's contract.
+                        unsafe { self.perform(&Request::Spawn(hash), frame) }.map(|line| format!("{why}; {line}"))
+                    }
+                    Err(why) => Err(why),
+                }
             }
             Request::Lift(by) => {
                 // SAFETY: forwarded from this function's contract.
@@ -1095,6 +1104,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
         "spawn.model" | "spawn.selected" if crate::warp::supported_build(&game.sites, game.size) => {
             game.ready(&[Site::PlayerPed], true)
         }
+        "weapons.set" => return effects::available(game, "weapons.all"),
         id if SPAWNS.contains(&id) => {
             if crate::warp::supported_build(&game.sites, game.size) {
                 Err("Use Vehicle model + Spawn selected above; category presets are not mapped yet.".to_owned())
@@ -1135,6 +1145,7 @@ fn value(id: &str) -> Option<Value> {
         "player.never_wanted" => Value::Bool(NEVER_WANTED.load(Ordering::Relaxed)),
         "player.god" => Value::Bool(GOD.load(Ordering::Relaxed)),
         "spawn.model" => Value::Index(SPAWN_MODEL_INDEX.load(Ordering::Relaxed)),
+        "weapons.set" => Value::Index(effects::weapon_set()),
         "time.hour" => Value::Number(f64::from(game.clock().map_or(0, |(hour, _, _)| hour))),
         "time.paused" => {
             let paused = game.at(Site::ClockPaused).and_then(|at| mem::read_vec(at, 1));
@@ -1164,6 +1175,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             Request::Cheat(CHEAT_HEALTH),
             "Asked the title for its own health cheat.".into(),
         ),
+        ("weapons.set", Value::Index(idx)) => Ok(Some(effects::choose_weapon_set(idx).unwrap_or_else(|| "No such weapon set.".into()))),
         ("spawn.model", Value::Index(idx))
             if crate::warp::supported_build(&game.sites, game.size) =>
         {
@@ -1176,12 +1188,14 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         }
         ("spawn.selected", _) if crate::warp::supported_build(&game.sites, game.size) => {
             let idx = SPAWN_MODEL_INDEX.load(Ordering::Relaxed);
-            let Some((label, hash)) = crate::vehicle_spawn::model_at(idx) else {
+            let Some((label, _)) = crate::vehicle_spawn::model_at(idx) else {
                 return Some(Err("No such vehicle model.".into()));
             };
+            // 1.0.2.1 keys its models by MurmurHash3 of the name (model_key), not joaat. Spawned on the ground
+            // in front of the player (vehicle_spawn); the title's own spawn, which drops it from higher, if not.
             asked(
-                Request::SpawnPreset { label, hash },
-                format!("Spawning {label} in front of the player."),
+                Request::SpawnPreset { label, hash: model_key(label) },
+                format!("Spawning {label} on the ground in front of the player."),
             )
         }
         (id, _) if SPAWNS.contains(&id) => {
