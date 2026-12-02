@@ -100,6 +100,12 @@ const SET_RANDOM_BOATS: u64 = 0xB1C9_2478_0BB2_BB92;
 const DISABLE_AMBIENT_ROAD_POPULATION: u64 = 0x577D_A37A_3923_3D5C;
 const ENABLE_AMBIENT_ROAD_POPULATION: u64 = 0x1ADD_715E_436F_420B;
 const SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x1DF5_91DA_54F2_AAC0;
+/// CLEAR_AREA (Vector3 in two slots, float radius, int flag): a `guide` name, not yet seen to work; what the flag
+/// does here is not known, it is given as 0. Called once when No traffic is turned on, around the player, to take
+/// away the vehicles already there (the densities above only stop new ones).
+const CLEAR_AREA: u64 = 0x1588_2A4E_C477_D569;
+/// How far around the player No traffic clears, in metres.
+const CLEAR_RADIUS: f32 = 300.0;
 /// Whether the road population was last turned off by No traffic (its natives hold until turned back).
 static ROADS_OFF: AtomicBool = AtomicBool::new(false);
 /// Whether the natives No traffic / No pedestrians found were logged once.
@@ -578,6 +584,7 @@ fn log_world_natives(game: &Game) {
         DISABLE_AMBIENT_ROAD_POPULATION,
         ENABLE_AMBIENT_ROAD_POPULATION,
         SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+        CLEAR_AREA,
     ]
     .iter()
     .map(|&h| format!("{h:#018x}: {}", if game.natives.find(h).is_some() { "found" } else { "absent" }))
@@ -611,6 +618,10 @@ unsafe fn no_traffic(game: &Game, on: bool) -> Result<(), String> {
             }
             native_if_found(game, SET_RANDOM_BOATS, &[u64::from(!on)])?;
         }
+        if on {
+            // SAFETY: forwarded from this function's contract.
+            unsafe { clear_around_player(game) }?;
+        }
     }
     if !on {
         return Ok(());
@@ -624,6 +635,27 @@ unsafe fn no_traffic(game: &Game, on: bool) -> Result<(), String> {
         native_if_found(game, SET_AMBIENT_VEHICLE_RANGE_MULTIPLIER_THIS_FRAME, &[float(0.0)])?;
         native_if_found(game, SET_DISABLE_RANDOM_TRAINS_THIS_FRAME, &[1])
     }
+}
+
+/// The vehicles already around the player taken away once (CLEAR_AREA), logged with the place and radius.
+///
+/// # Safety
+/// On the title's thread.
+unsafe fn clear_around_player(game: &Game) -> Result<(), String> {
+    if game.natives.find(CLEAR_AREA).is_none() {
+        return Ok(());
+    }
+    // SAFETY: forwarded from this function's contract.
+    let Some([x, y, z]) = (unsafe { game.world_position() }) else {
+        log("no traffic: clear area skipped, the player's place is not known");
+        return Ok(());
+    };
+    let [bx, by, bz] = [x, y, z].map(f32::to_bits);
+    let place = [u64::from(bx) | u64::from(by) << 32, u64::from(bz)];
+    // SAFETY: CLEAR_AREA with the place's two slots, a float radius and an int flag.
+    unsafe { game.native(CLEAR_AREA, &[place[0], place[1], float(CLEAR_RADIUS), 0]) }?;
+    log(&format!("no traffic: clear area {CLEAR_RADIUS} m around {x:.1} {y:.1} {z:.1}, flag 0"));
+    Ok(())
 }
 
 unsafe fn no_peds(game: &Game, on: bool) -> Result<(), String> {
