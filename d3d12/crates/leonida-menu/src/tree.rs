@@ -42,6 +42,17 @@ const WEATHERS: [&str; 9] = [
     "Windy",
 ];
 
+const SPAWN_MODELS: [&str; 8] = [
+    "Banshee",
+    "Thrax",
+    "Cypher",
+    "Feroci",
+    "Sultan",
+    "Futo",
+    "Sentinel",
+    "Penumbra",
+];
+
 const fn toggle(id: Id, label: &'static str, help: &'static str) -> Item {
     Item::new(id, label, help, Kind::Toggle)
 }
@@ -194,6 +205,17 @@ pub fn pages() -> Vec<Page> {
     pages[SPAWN] = Page {
         title: "Spawn vehicle",
         items: vec![
+            Item::new(
+                "spawn.model",
+                "Vehicle model",
+                "Use Left and Right to pick a verified vehicle by name, then choose Spawn selected.",
+                Kind::Choice(&SPAWN_MODELS),
+            ),
+            action(
+                "spawn.selected",
+                "Spawn selected",
+                "Spawn the vehicle chosen in Vehicle model above.",
+            ),
             action(
                 "spawn.sports",
                 "Sports car",
