@@ -105,6 +105,14 @@ const SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x1DF5_91DA_54F2_AAC0
 /// game (02/12): the flags 0, 1, 2, 4 ... 128 one at a time left the vehicles; 0xffff took them away, without a crash.
 /// Which of its bits does it is not known.
 const CLEAR_AREA: u64 = 0x1588_2A4E_C477_D569;
+/// No pedestrians: the densities at 0 and CLEAR_AREA 0xffff left the pedestrians (02/12), and GET_PED_NEARBY_PEDS on
+/// a buffer of our own ended the title. Trial: CLEAR_AREA with every bit of the int flag set, 0xffffffff, in case the
+/// pedestrians are a bit above 0xffff; repeated every [`CLEAR_EVERY_MS`] while No pedestrians is on.
+const CLEAR_PEDS_FLAG: u64 = 0xFFFF_FFFF;
+/// When No pedestrians last cleared, as [`LAST_CLEAR_MS`].
+static LAST_PEDS_CLEAR_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// How many times No pedestrians cleared since it was turned on.
+static PEDS_CLEARS: AtomicUsize = AtomicUsize::new(0);
 /// The flag that took the vehicles away.
 const CLEAR_FLAG: u64 = 0xFFFF;
 /// Cleared once, the vehicles came back right after, police patrols with them (02/12): while No traffic is on the
@@ -639,7 +647,7 @@ unsafe fn no_traffic(game: &Game, on: bool) -> Result<(), String> {
     if last == u64::MAX || now.saturating_sub(last) >= CLEAR_EVERY_MS {
         LAST_CLEAR_MS.store(now, Ordering::Relaxed);
         // SAFETY: forwarded from this function's contract.
-        unsafe { clear_around_player(game) }?;
+        unsafe { clear_area(game, CLEAR_FLAG, &CLEARS, "no traffic") }?;
     }
     for hash in VEHICLE_DENSITY {
         // SAFETY: each takes one float, for this update.
@@ -652,26 +660,26 @@ unsafe fn no_traffic(game: &Game, on: bool) -> Result<(), String> {
     }
 }
 
-/// The vehicles already around the player taken away once (CLEAR_AREA), logged with the place and radius.
+/// CLEAR_AREA around the player with `flag`, counted in `count` and logged at the 1st and every 30th, as `what`.
 ///
 /// # Safety
 /// On the title's thread.
-unsafe fn clear_around_player(game: &Game) -> Result<(), String> {
+unsafe fn clear_area(game: &Game, flag: u64, count: &AtomicUsize, what: &str) -> Result<(), String> {
     if game.natives.find(CLEAR_AREA).is_none() {
         return Ok(());
     }
     // SAFETY: forwarded from this function's contract.
     let Some([x, y, z]) = (unsafe { game.world_position() }) else {
-        log("no traffic: clear area skipped, the player's place is not known");
+        log(&format!("{what}: clear area skipped, the player's place is not known"));
         return Ok(());
     };
     let [bx, by, bz] = [x, y, z].map(f32::to_bits);
     let place = [u64::from(bx) | u64::from(by) << 32, u64::from(bz)];
     // SAFETY: CLEAR_AREA with the place's two slots, a float radius and an int flag.
-    unsafe { game.native(CLEAR_AREA, &[place[0], place[1], float(CLEAR_RADIUS), CLEAR_FLAG]) }?;
-    let n = CLEARS.fetch_add(1, Ordering::Relaxed) + 1;
+    unsafe { game.native(CLEAR_AREA, &[place[0], place[1], float(CLEAR_RADIUS), flag]) }?;
+    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n % 30 == 0 {
-        log(&format!("no traffic: clear area no. {n}, {CLEAR_RADIUS} m around {x:.1} {y:.1} {z:.1}, flag {CLEAR_FLAG:#x}"));
+        log(&format!("{what}: clear area no. {n}, {CLEAR_RADIUS} m around {x:.1} {y:.1} {z:.1}, flag {flag:#x}"));
     }
     Ok(())
 }
@@ -685,7 +693,16 @@ fn clock_ms() -> u64 {
 unsafe fn no_peds(game: &Game, on: bool) -> Result<(), String> {
     log_world_natives(game);
     if !on {
+        LAST_PEDS_CLEAR_MS.store(u64::MAX, Ordering::Relaxed);
+        PEDS_CLEARS.store(0, Ordering::Relaxed);
         return Ok(());
+    }
+    let now = clock_ms();
+    let last = LAST_PEDS_CLEAR_MS.load(Ordering::Relaxed);
+    if last == u64::MAX || now.saturating_sub(last) >= CLEAR_EVERY_MS {
+        LAST_PEDS_CLEAR_MS.store(now, Ordering::Relaxed);
+        // SAFETY: forwarded from this function's contract.
+        unsafe { clear_area(game, CLEAR_PEDS_FLAG, &PEDS_CLEARS, "no peds") }?;
     }
     for hash in PED_DENSITY {
         // SAFETY: each takes one float, for this update.
