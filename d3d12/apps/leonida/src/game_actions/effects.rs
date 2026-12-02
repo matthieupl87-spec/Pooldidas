@@ -476,13 +476,19 @@ const FN_ENTITY_FROM_REF: usize = 0x00D3_5050;
 /// 1.0.2.1: two of the title's per-vehicle lookups by the entity's word at +0x9C, as its vehicle commands do.
 const FN_VEHICLE_LOOKUP_A: usize = 0x0505_6860;
 const FN_VEHICLE_LOOKUP_B: usize = 0x04E6_8150;
-/// How much of the vehicle is kept, and of each block one of its words points at.
-const SNAPSHOT_VEHICLE: usize = 0x3000;
-const SNAPSHOT_BLOCK: usize = 0x400;
-const SNAPSHOT_POINTERS: usize = 600;
+/// The resolver's answer is a 0x100-byte entry of a table (its neighbours are other entities), so only that much of
+/// it is kept; the vehicle's own state is in the blocks it points at. Each pointed-at block is kept and followed in
+/// turn, up to `SNAPSHOT_DEPTH` steps away, `SNAPSHOT_BLOCKS` blocks in all.
+const SNAPSHOT_ENTRY: usize = 0x100;
+const SNAPSHOT_LOOKUP: usize = 0x1000;
+const SNAPSHOT_NEAR: usize = 0x800;
+const SNAPSHOT_FAR: usize = 0x400;
+const SNAPSHOT_DEPTH: usize = 3;
+const SNAPSHOT_BLOCKS: usize = 1500;
 
-/// The current vehicle's memory to a file (`%TEMP%\leonida-actions\tuning-*.bin`): its own bytes, the two
-/// per-vehicle blocks its commands look up, and a block at each word of it that points into readable memory.
+/// The current vehicle's memory to a file (`%TEMP%\leonida-actions\tuning-*.bin`): its table entry, the two
+/// per-vehicle blocks its commands look up, and the blocks they point at (not into the title's image), named by
+/// the path that reached them (`e.80.10`: the entry's word at +0x80, then that block's word at +0x10).
 /// Only read: for comparing a vehicle before and after a change at the game's garage.
 unsafe fn snapshot(game: &Game) -> Result<String, String> {
     use crate::player::mem;
@@ -499,30 +505,43 @@ unsafe fn snapshot(game: &Game) -> Result<String, String> {
     if vehicle < 0x1_0000 {
         return Err("the vehicle's entity was not found".into());
     }
-    let mut chunks: Vec<(String, usize, Vec<u8>)> = Vec::new();
-    let own = mem::read_vec(vehicle, SNAPSHOT_VEHICLE).ok_or("the vehicle's memory could not be read")?;
+    let own = mem::read_vec(vehicle, SNAPSHOT_ENTRY).ok_or("the vehicle's memory could not be read")?;
+    let mut chunks: Vec<(String, usize, Vec<u8>)> = vec![("e".into(), vehicle, own)];
     if let Some(id) = mem::read_vec(vehicle + 0x9C, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) {
-        for (name, rva) in [("lookup_a", FN_VEHICLE_LOOKUP_A), ("lookup_b", FN_VEHICLE_LOOKUP_B)] {
+        for (name, rva) in [("a", FN_VEHICLE_LOOKUP_A), ("b", FN_VEHICLE_LOOKUP_B)] {
             // SAFETY: the title's lookups, with the word its vehicle commands give them.
             let lookup: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(game.base + rva) };
             let at = unsafe { lookup(id) };
-            if let Some(bytes) = (at >= 0x1_0000).then(|| mem::read_vec(at, SNAPSHOT_VEHICLE)).flatten() {
+            if let Some(bytes) = (at >= 0x1_0000).then(|| mem::read_vec(at, SNAPSHOT_LOOKUP)).flatten() {
                 chunks.push((name.into(), at, bytes));
             }
         }
     }
-    let mut pointers = 0;
-    for off in (0..own.len()).step_by(8) {
-        let word = u64::from_le_bytes(own[off..off + 8].try_into().unwrap_or_default()) as usize;
-        if pointers >= SNAPSHOT_POINTERS || !(0x1_0000..0x8000_0000_0000).contains(&word) || word % 8 != 0 {
-            continue;
+    let image = game.base..game.base + game.size;
+    let mut seen: std::collections::HashSet<usize> = chunks.iter().map(|c| c.1).collect();
+    let mut level = 0..chunks.len();
+    for depth in 1..=SNAPSHOT_DEPTH {
+        let size = if depth == 1 { SNAPSHOT_NEAR } else { SNAPSHOT_FAR };
+        let start = chunks.len();
+        for i in level.clone() {
+            for off in (0..chunks[i].2.len().saturating_sub(7)).step_by(8) {
+                let word = u64::from_le_bytes(chunks[i].2[off..off + 8].try_into().unwrap_or_default()) as usize;
+                if chunks.len() >= SNAPSHOT_BLOCKS
+                    || !(0x1_0000..0x8000_0000_0000).contains(&word)
+                    || word % 8 != 0
+                    || image.contains(&word)
+                    || !seen.insert(word)
+                {
+                    continue;
+                }
+                if let Some(bytes) = mem::read_vec(word, size) {
+                    let name = format!("{}.{off:x}", chunks[i].0);
+                    chunks.push((name, word, bytes));
+                }
+            }
         }
-        if let Some(bytes) = mem::read_vec(word, SNAPSHOT_BLOCK) {
-            chunks.push((format!("p{off:04x}"), word, bytes));
-            pointers += 1;
-        }
+        level = start..chunks.len();
     }
-    chunks.insert(0, ("vehicle".into(), vehicle, own));
     let dir = super::out_dir();
     let _ = std::fs::create_dir_all(&dir);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
