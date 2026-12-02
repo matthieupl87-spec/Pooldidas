@@ -132,9 +132,11 @@ static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 static GOD: AtomicBool = AtomicBool::new(false);
 static GOD_AT: AtomicU64 = AtomicU64::new(0);
 /// Currently selected index in the F4 `Spawn vehicle` -> `Vehicle model` choice list.
-/// The update a vehicle was asked of the title's spawn at: it places it high above the ground, so it is looked for
-/// and set on its wheels over the next updates ([`PLACE_EVERY`], given up after [`PLACE_FOR`]).
-static PLACE_SPAWN: Mutex<Option<u64>> = Mutex::new(None);
+/// The update a vehicle was spawned at, and whether it is to be set on the ground (the title's own spawn places it
+/// high above): it is looked for over the next updates ([`PLACE_EVERY`], given up after [`PLACE_FOR`]), set on
+/// its wheels, and entered when [`SPAWN_INSIDE`] is on.
+static PLACE_SPAWN: Mutex<Option<(u64, bool)>> = Mutex::new(None);
+static SPAWN_INSIDE: AtomicBool = AtomicBool::new(false);
 const PLACE_EVERY: u64 = 10;
 const PLACE_FOR: u64 = 300;
 /// The model picked on each vehicle category's page (`leonida_menu::vehicles`).
@@ -232,6 +234,8 @@ const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
 const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
 /// SET_VEHICLE_ON_GROUND_PROPERLY (Vehicle, BOOL, int, BOOL) -> BOOL.
 const SET_VEHICLE_ON_GROUND_PROPERLY: u64 = 0xFE1F_80AD_8D9C_CCDA;
+/// SET_PED_INTO_VEHICLE (Ped, Vehicle, int seat): -1 is the driver's seat.
+const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
 
 /// The most argument slots a native call passes.
 const NATIVE_SLOTS: usize = 32;
@@ -708,7 +712,7 @@ impl Game {
                     .iter()
                     .all(|&hash| self.natives.find(hash).is_some())
                 {
-                    *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+                    *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((frame, true));
                 }
                 Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
             }
@@ -808,12 +812,12 @@ impl Game {
         place.iter().all(|c| c.is_finite() && c.abs() < 1.0e6).then_some(place)
     }
 
-    /// The vehicle nearest the player (the one just spawned above them), set on its wheels on the ground below.
-    /// `None` while there is none near yet.
+    /// The vehicle nearest the player (the one just spawned), set on its wheels on the ground below (`ground`), and
+    /// the player put in its driver's seat when [`SPAWN_INSIDE`] is on. `None` while there is none near yet.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
-    unsafe fn place_spawned(&self) -> Result<Option<String>, String> {
+    unsafe fn place_spawned(&self, ground: bool) -> Result<Option<String>, String> {
         // SAFETY: forwarded from this function's contract.
         let here = unsafe { self.world_position() }.ok_or("no player place")?;
         let [x, y, z] = here.map(f32::to_bits);
@@ -832,16 +836,24 @@ impl Game {
             return Ok(None);
         }
         let place = |out: [u64; 4]| [out[0] as u32, (out[0] >> 32) as u32, out[1] as u32].map(f32::from_bits);
-        // SAFETY: as above; GET_ENTITY_COORDS with the vehicle's two slots and its flag.
-        let before = place(unsafe { self.native(GET_ENTITY_COORDS, &[car[0], car[1], 1]) }?);
-        // SAFETY: as above; SET_VEHICLE_ON_GROUND_PROPERLY with the vehicle's two slots, a BOOL, an int, a BOOL.
-        let set = unsafe { self.native(SET_VEHICLE_ON_GROUND_PROPERLY, &[car[0], car[1], 0, 0, 0]) }?;
-        // SAFETY: as above.
-        let after = place(unsafe { self.native(GET_ENTITY_COORDS, &[car[0], car[1], 1]) }?);
-        Ok(Some(format!(
-            "the spawned vehicle ({:#x} {:#x}) set on the ground (gave {}): from {before:?} to {after:?}, the player at {here:?}",
-            car[0], car[1], set[0] & 0xFF
-        )))
+        let mut line = format!("the spawned vehicle ({:#x} {:#x}), the player at {here:?}", car[0], car[1]);
+        if ground {
+            // SAFETY: as above; GET_ENTITY_COORDS with the vehicle's two slots and its flag.
+            let before = place(unsafe { self.native(GET_ENTITY_COORDS, &[car[0], car[1], 1]) }?);
+            // SAFETY: as above; SET_VEHICLE_ON_GROUND_PROPERLY with the vehicle's two slots, a BOOL, an int, a BOOL.
+            let set = unsafe { self.native(SET_VEHICLE_ON_GROUND_PROPERLY, &[car[0], car[1], 0, 0, 0]) }?;
+            // SAFETY: as above.
+            let after = place(unsafe { self.native(GET_ENTITY_COORDS, &[car[0], car[1], 1]) }?);
+            line += &format!(": set on the ground (gave {}) from {before:?} to {after:?}", set[0] & 0xFF);
+        }
+        if SPAWN_INSIDE.load(Ordering::Relaxed) && self.natives.find(SET_PED_INTO_VEHICLE).is_some() {
+            // SAFETY: as above; PLAYER_PED_ID takes no arguments.
+            let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
+            // SAFETY: as above; SET_PED_INTO_VEHICLE with the ped's and the vehicle's two slots and the seat (-1).
+            unsafe { self.native(SET_PED_INTO_VEHICLE, &[me[0], me[1], car[0], car[1], u64::MAX]) }?;
+            line += "; the player put in the driver's seat";
+        }
+        Ok(Some(line))
     }
 
     /// Calls the native with `hash` ([`call_native`]); its first four result slots.
@@ -1003,9 +1015,9 @@ impl Game {
             log(&format!("update {frame}: {line}"));
         }
         let placing = *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = placing.filter(|&at| frame > at && (frame - at).is_multiple_of(PLACE_EVERY)) {
+        if let Some((at, ground)) = placing.filter(|&(at, _)| frame > at && (frame - at).is_multiple_of(PLACE_EVERY)) {
             // SAFETY: forwarded from this function's contract.
-            let done = match unsafe { self.place_spawned() } {
+            let done = match unsafe { self.place_spawned(ground) } {
                 Ok(Some(line)) => {
                     log(&format!("update {frame}: {line}"));
                     true
@@ -1021,6 +1033,10 @@ impl Game {
             }
         }
         if let Some(line) = unsafe { crate::vehicle_spawn::tick(self.base, self.size) } {
+            // On the ground already: only entered, if that is asked.
+            if line.starts_with("spawned ") && SPAWN_INSIDE.load(Ordering::Relaxed) {
+                *PLACE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((frame, false));
+            }
             log(&format!("update {frame}: {line}"));
         }
         let mut warp = WARP.lock().unwrap_or_else(|e| e.into_inner());
@@ -1177,6 +1193,13 @@ fn available(id: &str) -> Option<Result<(), String>> {
         id if vehicles::category(id).is_some() && crate::warp::supported_build(&game.sites, game.size) => {
             game.ready(&[Site::PlayerPed], true)
         }
+        "vehicle.spawn_inside" => game.ready(&[], true).and_then(|()| {
+            [GET_CLOSEST_VEHICLE, SET_PED_INTO_VEHICLE, GET_ENTITY_COORDS]
+                .iter()
+                .all(|&hash| game.natives.find(hash).is_some())
+                .then_some(())
+                .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
+        }),
         "spawn.model" | "spawn.selected" if crate::warp::supported_build(&game.sites, game.size) => {
             game.ready(&[Site::PlayerPed], true)
         }
@@ -1223,6 +1246,7 @@ fn value(id: &str) -> Option<Value> {
         "player.never_wanted" => Value::Bool(NEVER_WANTED.load(Ordering::Relaxed)),
         "player.god" => Value::Bool(GOD.load(Ordering::Relaxed)),
         "spawn.model" => Value::Index(SPAWN_MODEL_INDEX.load(Ordering::Relaxed)),
+        "vehicle.spawn_inside" => Value::Bool(SPAWN_INSIDE.load(Ordering::Relaxed)),
         id if vehicles::category(id).is_some_and(|(_, c)| c.choice == id) => {
             let (i, _) = vehicles::category(id)?;
             Value::Index(CATEGORY_PICK[i].load(Ordering::Relaxed))
@@ -1274,6 +1298,10 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 // higher, then set on the ground) if that one cannot.
                 asked(Request::SpawnPreset { label: model, hash: model_key(model) }, format!("Spawning {name}."))
             }
+        }
+        ("vehicle.spawn_inside", Value::Bool(on)) => {
+            SPAWN_INSIDE.store(on, Ordering::Relaxed);
+            Ok(Some(if on { "Spawned vehicles are entered at once." } else { "Spawned vehicles are left beside you." }.into()))
         }
         ("spawn.model", Value::Index(idx))
             if crate::warp::supported_build(&game.sites, game.size) =>

@@ -97,6 +97,17 @@ const SET_GRAVITY_LEVEL: u64 = 0x469B_4D71_49A5_CD26;
 
 /// The faster run's move rate, the vehicle's power with Speed boost, and the stamina given back.
 const FAST_RUN_RATE: f32 = 1.45;
+/// SET_VEHICLE_TYRES_CAN_BURST (Vehicle, BOOL).
+const SET_VEHICLE_TYRES_CAN_BURST: u64 = 0xCAEF_901A_142F_5B16;
+/// SET_VEHICLE_TYRE_FIXED (Vehicle, int tyre).
+const SET_VEHICLE_TYRE_FIXED: u64 = 0xE96D_F8FD_94B9_3678;
+/// SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS (Vehicle, BOOL).
+const SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS: u64 = 0xFD75_FA0D_36FC_7AA1;
+/// WASH_DECALS_FROM_VEHICLE (Vehicle, float) and REMOVE_DECALS_FROM_VEHICLE (Vehicle): marks, blood, mud.
+const WASH_DECALS_FROM_VEHICLE: u64 = 0x4DBA_312A_4981_EA48;
+const REMOVE_DECALS_FROM_VEHICLE: u64 = 0x28D1_EA2E_EAD3_4512;
+/// The tyres a vehicle can have, as the studio's earlier games number them (0 to 5, then the trailers' 45 and 47).
+const TYRES: [u64; 8] = [0, 1, 2, 3, 4, 5, 45, 47];
 const BOOST_POWER: f32 = 1.8;
 const STAMINA: f32 = 100.0;
 
@@ -127,7 +138,7 @@ struct Action {
     run: unsafe fn(&Game) -> Result<String, String>,
 }
 
-static TOGGLES: [Toggle; 11] = [
+static TOGGLES: [Toggle; 13] = [
     Toggle { id: "player.invisible", natives: &[PLAYER_PED_ID, SET_ENTITY_VISIBLE], keep: Keep::Every(60), set: invisible },
     Toggle { id: "player.no_ragdoll", natives: &[PLAYER_PED_ID, SET_PED_CAN_RAGDOLL], keep: Keep::Every(60), set: no_ragdoll },
     Toggle { id: "player.stamina", natives: &[PLAYER_PED_ID, RESTORE_PED_STAMINA], keep: Keep::Every(15), set: stamina },
@@ -144,6 +155,18 @@ static TOGGLES: [Toggle; 11] = [
         keep: Keep::EveryUpdate,
         set: boost,
     },
+    Toggle {
+        id: "vehicle.tyres",
+        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_TYRES_CAN_BURST],
+        keep: Keep::Every(60),
+        set: tyres,
+    },
+    Toggle {
+        id: "vehicle.lights",
+        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS],
+        keep: Keep::Every(60),
+        set: lights,
+    },
     Toggle { id: "weapons.no_reload", natives: &[PLAYER_PED_ID, SET_PED_INFINITE_AMMO_CLIP], keep: Keep::Every(60), set: no_reload },
     Toggle {
         id: "weapons.infinite_ammo",
@@ -156,9 +179,10 @@ static TOGGLES: [Toggle; 11] = [
     Toggle { id: "world.no_police", natives: &[SET_CREATE_RANDOM_COPS], keep: Keep::OnChange, set: no_police },
 ];
 
-static ACTIONS: [Action; 4] = [
+static ACTIONS: [Action; 5] = [
     Action { id: "weapons.all", natives: &[PLAYER_PED_ID, VI_GIVE_ITEM_TO_PED_ASYNC], run: give_weapon_set },
     Action { id: "vehicle.repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FIXED], run: repair },
+    Action { id: "vehicle.fix_tyres", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_TYRE_FIXED], run: fix_tyres },
     Action { id: "vehicle.clean", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DIRT_LEVEL], run: clean },
     Action {
         id: "vehicle.flip",
@@ -172,7 +196,7 @@ static ACTIONS: [Action; 4] = [
 static GRAVITY: Toggle =
     Toggle { id: "world.moon_gravity", natives: &[SET_GRAVITY_LEVEL], keep: Keep::OnChange, set: moon_gravity };
 
-const COUNT: usize = 12;
+const COUNT: usize = TOGGLES.len() + 1;
 
 /// Per toggle (the table's order, then [`GRAVITY`]): on, changed since given, the update it was last given at,
 /// and whether keeping it up failed (logged once until it works again).
@@ -432,7 +456,36 @@ unsafe fn repair(game: &Game) -> Result<String, String> {
 
 unsafe fn clean(game: &Game) -> Result<String, String> {
     // SAFETY: SET_VEHICLE_DIRT_LEVEL takes the vehicle and a float.
-    unsafe { game.on_vehicle(SET_VEHICLE_DIRT_LEVEL, &[float(0.0)]) }.map(|()| "the vehicle washed".into())
+    unsafe { game.on_vehicle(SET_VEHICLE_DIRT_LEVEL, &[float(0.0)]) }?;
+    // The marks too, where this executable has the natives for them (not its paint's wear: no native for that).
+    let mut marks = 0;
+    if game.natives.find(WASH_DECALS_FROM_VEHICLE).is_some() {
+        // SAFETY: WASH_DECALS_FROM_VEHICLE takes the vehicle and a float (1: all).
+        marks += usize::from(unsafe { game.on_vehicle(WASH_DECALS_FROM_VEHICLE, &[float(1.0)]) }.is_ok());
+    }
+    if game.natives.find(REMOVE_DECALS_FROM_VEHICLE).is_some() {
+        // SAFETY: REMOVE_DECALS_FROM_VEHICLE takes the vehicle.
+        marks += usize::from(unsafe { game.on_vehicle(REMOVE_DECALS_FROM_VEHICLE, &[]) }.is_ok());
+    }
+    Ok(format!("the vehicle washed ({marks} of 2 mark removals given)"))
+}
+
+unsafe fn fix_tyres(game: &Game) -> Result<String, String> {
+    for tyre in TYRES {
+        // SAFETY: SET_VEHICLE_TYRE_FIXED takes the vehicle and a tyre's number.
+        unsafe { game.on_vehicle(SET_VEHICLE_TYRE_FIXED, &[tyre]) }?;
+    }
+    Ok("the vehicle's tyres fixed".into())
+}
+
+unsafe fn tyres(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: SET_VEHICLE_TYRES_CAN_BURST takes the vehicle and a BOOL: they cannot burst while this is on.
+    unsafe { game.on_vehicle(SET_VEHICLE_TYRES_CAN_BURST, &[u64::from(!on)]) }
+}
+
+unsafe fn lights(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS takes the vehicle and a BOOL.
+    unsafe { game.on_vehicle(SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS, &[u64::from(on)]) }
 }
 
 unsafe fn flip(game: &Game) -> Result<String, String> {

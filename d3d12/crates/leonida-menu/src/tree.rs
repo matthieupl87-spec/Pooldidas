@@ -197,7 +197,10 @@ pub fn pages() -> Vec<Page> {
                 SPAWN,
             ),
             action("vehicle.repair", "Repair", "Fix the current vehicle."),
-            action("vehicle.clean", "Clean", "Wash the current vehicle."),
+            action("vehicle.clean", "Clean", "Wash the current vehicle: dirt and marks (not worn paint)."),
+            action("vehicle.fix_tyres", "Fix tyres", "Mend the current vehicle's burst tyres."),
+            toggle("vehicle.tyres", "Bulletproof tyres", "The current vehicle's tyres cannot burst."),
+            toggle("vehicle.lights", "Unbreakable lights", "The current vehicle's lights cannot break."),
             action(
                 "vehicle.flip",
                 "Flip upright",
