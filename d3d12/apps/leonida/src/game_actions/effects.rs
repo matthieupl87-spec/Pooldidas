@@ -90,6 +90,20 @@ const VEHICLE_DENSITY: [u64; 3] = [0x03D8_4ECC_9F9C_8B14, 0x6F1E_15F3_E06E_2BBB,
 /// SET_PED_DENSITY_MULTIPLIER_THIS_FRAME (float): inferred-medium; SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME
 /// (float): corroborated.
 const PED_DENSITY: [u64; 2] = [0x20E1_0293_D13A_DD21, 0x5E3F_C767_85AA_9EBC];
+/// Tried with traffic and pedestrians when the title has them (nativedb names, not yet seen to work):
+/// SET_AMBIENT_VEHICLE_RANGE_MULTIPLIER_THIS_FRAME (float), SET_DISABLE_RANDOM_TRAINS_THIS_FRAME (BOOL),
+/// SET_RANDOM_BOATS (BOOL), DISABLE_AMBIENT_ROAD_POPULATION (BOOL, BOOL) / ENABLE_AMBIENT_ROAD_POPULATION (),
+/// _SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME (float).
+const SET_AMBIENT_VEHICLE_RANGE_MULTIPLIER_THIS_FRAME: u64 = 0xFA3F_F61B_2CBD_A50C;
+const SET_DISABLE_RANDOM_TRAINS_THIS_FRAME: u64 = 0x1789_9008_2BD7_79FC;
+const SET_RANDOM_BOATS: u64 = 0xB1C9_2478_0BB2_BB92;
+const DISABLE_AMBIENT_ROAD_POPULATION: u64 = 0x577D_A37A_3923_3D5C;
+const ENABLE_AMBIENT_ROAD_POPULATION: u64 = 0x1ADD_715E_436F_420B;
+const SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x1DF5_91DA_54F2_AAC0;
+/// Whether the road population was last turned off by No traffic (its natives hold until turned back).
+static ROADS_OFF: AtomicBool = AtomicBool::new(false);
+/// Whether the natives No traffic / No pedestrians found were logged once.
+static WORLD_LOGGED: AtomicBool = AtomicBool::new(false);
 /// _SET_DISABLE_PLAYER_WANTED_LEVEL (Ped player, BOOL disable), SET_POLICE_IGNORE_PLAYER (Ped player, BOOL),
 /// SET_MAX_WANTED_LEVEL (int) and GET_MAX_WANTED_LEVEL () -> int: nativedb names, not yet seen to work.
 const SET_DISABLE_PLAYER_WANTED_LEVEL: u64 = 0xC6E0_04E4_798B_2EC7;
@@ -506,7 +520,52 @@ unsafe fn infinite_ammo(game: &Game, on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Logs once which of the extra world natives this executable has.
+fn log_world_natives(game: &Game) {
+    if WORLD_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let found: Vec<String> = [
+        SET_AMBIENT_VEHICLE_RANGE_MULTIPLIER_THIS_FRAME,
+        SET_DISABLE_RANDOM_TRAINS_THIS_FRAME,
+        SET_RANDOM_BOATS,
+        DISABLE_AMBIENT_ROAD_POPULATION,
+        ENABLE_AMBIENT_ROAD_POPULATION,
+        SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+    ]
+    .iter()
+    .map(|&h| format!("{h:#018x}: {}", if game.natives.find(h).is_some() { "found" } else { "absent" }))
+    .collect();
+    log(&format!("world natives: {}", found.join(", ")));
+}
+
+/// Calls `hash` when this executable has it; its absence is not an error (logged once by [`log_world_natives`]).
+///
+/// # Safety
+/// `args` must be what the native takes; on the title's thread.
+unsafe fn native_if_found(game: &Game, hash: u64, args: &[u64]) -> Result<(), String> {
+    if game.natives.find(hash).is_none() {
+        return Ok(());
+    }
+    // SAFETY: forwarded from this function's contract.
+    unsafe { game.native(hash, args) }.map(|_| ())
+}
+
 unsafe fn no_traffic(game: &Game, on: bool) -> Result<(), String> {
+    log_world_natives(game);
+    // The road population holds until turned back: only on a change.
+    if ROADS_OFF.swap(on, Ordering::Relaxed) != on {
+        // SAFETY: DISABLE_AMBIENT_ROAD_POPULATION takes two BOOLs, ENABLE_AMBIENT_ROAD_POPULATION none;
+        // SET_RANDOM_BOATS a BOOL.
+        unsafe {
+            if on {
+                native_if_found(game, DISABLE_AMBIENT_ROAD_POPULATION, &[1, 0])?;
+            } else {
+                native_if_found(game, ENABLE_AMBIENT_ROAD_POPULATION, &[])?;
+            }
+            native_if_found(game, SET_RANDOM_BOATS, &[u64::from(!on)])?;
+        }
+    }
     if !on {
         return Ok(());
     }
@@ -514,10 +573,15 @@ unsafe fn no_traffic(game: &Game, on: bool) -> Result<(), String> {
         // SAFETY: each takes one float, for this update.
         unsafe { game.native(hash, &[float(0.0)]) }?;
     }
-    Ok(())
+    // SAFETY: a float and a BOOL, for this update.
+    unsafe {
+        native_if_found(game, SET_AMBIENT_VEHICLE_RANGE_MULTIPLIER_THIS_FRAME, &[float(0.0)])?;
+        native_if_found(game, SET_DISABLE_RANDOM_TRAINS_THIS_FRAME, &[1])
+    }
 }
 
 unsafe fn no_peds(game: &Game, on: bool) -> Result<(), String> {
+    log_world_natives(game);
     if !on {
         return Ok(());
     }
@@ -525,7 +589,8 @@ unsafe fn no_peds(game: &Game, on: bool) -> Result<(), String> {
         // SAFETY: each takes one float, for this update.
         unsafe { game.native(hash, &[float(0.0)]) }?;
     }
-    Ok(())
+    // SAFETY: one float, for this update.
+    unsafe { native_if_found(game, SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[float(0.0)]) }
 }
 
 unsafe fn no_police(game: &Game, on: bool) -> Result<(), String> {
