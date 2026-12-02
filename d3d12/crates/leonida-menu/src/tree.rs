@@ -198,6 +198,7 @@ pub fn pages() -> Vec<Page> {
             ),
             action("vehicle.repair", "Repair", "Fix the current vehicle."),
             action("vehicle.clean", "Clean", "Wash the current vehicle: dirt and marks (not worn paint)."),
+            action("vehicle.parts", "Vehicle parts", "Lists the items the current vehicle carries (its garage parts), as codes. Only reads."),
             action("vehicle.snapshot", "Tuning snapshot", "Saves the current vehicle's memory to a file. At the garage, standing still: before, after one change, after undoing it."),
             action("vehicle.fix_tyres", "Fix tyres", "Mend the current vehicle's burst tyres."),
             toggle("vehicle.tyres", "Bulletproof tyres", "The current vehicle's tyres cannot burst."),

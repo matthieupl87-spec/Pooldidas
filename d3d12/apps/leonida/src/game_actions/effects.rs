@@ -179,11 +179,12 @@ static TOGGLES: [Toggle; 13] = [
     Toggle { id: "world.no_police", natives: &[SET_CREATE_RANDOM_COPS], keep: Keep::OnChange, set: no_police },
 ];
 
-static ACTIONS: [Action; 6] = [
+static ACTIONS: [Action; 7] = [
     Action { id: "weapons.all", natives: &[PLAYER_PED_ID, VI_GIVE_ITEM_TO_PED_ASYNC], run: give_weapon_set },
     Action { id: "vehicle.repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FIXED], run: repair },
     Action { id: "vehicle.fix_tyres", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_TYRE_FIXED], run: fix_tyres },
     Action { id: "vehicle.snapshot", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING], run: snapshot },
+    Action { id: "vehicle.parts", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING], run: parts },
     Action { id: "vehicle.clean", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DIRT_LEVEL], run: clean },
     Action {
         id: "vehicle.flip",
@@ -476,6 +477,64 @@ const FN_ENTITY_FROM_REF: usize = 0x00D3_5050;
 /// 1.0.2.1: two of the title's per-vehicle lookups by the entity's word at +0x9C, as its vehicle commands do.
 const FN_VEHICLE_LOOKUP_A: usize = 0x0505_6860;
 const FN_VEHICLE_LOOKUP_B: usize = 0x04E6_8150;
+/// The current vehicle's table entry, through the title's resolver (1.0.2.1 only: the caller checks the build).
+unsafe fn vehicle_entry(game: &Game) -> Result<usize, String> {
+    // SAFETY: forwarded from this function's contract.
+    let car = unsafe { game.vehicle_ref() }?;
+    // SAFETY: the title's own resolver, called as its vehicle commands call it: a pointer to the two slots.
+    let resolve: unsafe extern "win64" fn(*const [u64; 2]) -> usize =
+        unsafe { std::mem::transmute(game.base + FN_ENTITY_FROM_REF) };
+    let vehicle = unsafe { resolve(&car) };
+    if vehicle < 0x1_0000 {
+        return Err("the vehicle's entity was not found".into());
+    }
+    Ok(vehicle)
+}
+
+/// Where the entry points at the block holding the vehicle's item list (seen at the garage on 1.0.2.1).
+const PARTS_BLOCK_AT: usize = 0x38;
+/// How much of that block is searched for the list (it sat at +0x3D0 on a Ganado).
+const PARTS_BLOCK_LEN: usize = 0x800;
+
+/// The vehicle's item list in its block: a head (capacity, count, first item's id, 0), then `count` items of
+/// (hash, quantity, id). The garage added two items to it (hood, spoiler) and took them off when undone.
+fn find_parts(block: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
+    let word = |o: usize| block.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    (0..block.len().saturating_sub(0x1C)).step_by(4).find_map(|o| {
+        let (cap, count, first, zero) = (word(o)?, word(o + 4)?, word(o + 8)?, word(o + 12)?);
+        let fits = (1..=0x100).contains(&cap) && (1..=cap).contains(&count) && zero == 0 && first != 0;
+        if !fits || word(o + 0x18)? != first || o + 0x10 + count as usize * 12 > block.len() {
+            return None;
+        }
+        Some(
+            (0..count as usize)
+                .map(|i| {
+                    let at = o + 0x10 + i * 12;
+                    (word(at).unwrap_or(0), word(at + 4).unwrap_or(0), word(at + 8).unwrap_or(0))
+                })
+                .collect(),
+        )
+    })
+}
+
+/// The current vehicle's item list (only read): one entry per item, hash and quantity, also in the log.
+unsafe fn parts(game: &Game) -> Result<String, String> {
+    use crate::player::mem;
+    if !crate::warp::supported_build(&game.sites, game.size) {
+        return Err("Not this build: the vehicle's memory places are known on 1.0.2.1 only.".into());
+    }
+    // SAFETY: forwarded from this function's contract.
+    let vehicle = unsafe { vehicle_entry(game) }?;
+    let block = mem::read_vec(vehicle + PARTS_BLOCK_AT, 8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()) as usize)
+        .filter(|&at| at >= 0x1_0000 && at % 8 == 0)
+        .and_then(|at| mem::read_vec(at, PARTS_BLOCK_LEN))
+        .ok_or("the vehicle's item block could not be read")?;
+    let items = find_parts(&block).ok_or("no item list found in the vehicle's block")?;
+    let list: Vec<String> = items.iter().map(|&(hash, qty, _)| format!("{hash:08x} x{qty}")).collect();
+    Ok(format!("vehicle parts ({}): {}", items.len(), list.join(", ")))
+}
+
 /// The resolver's answer is a 0x100-byte entry of a table (its neighbours are other entities), so only that much of
 /// it is kept; the vehicle's own state is in the blocks it points at. Each pointed-at block is kept and followed in
 /// turn, up to `SNAPSHOT_DEPTH` steps away, `SNAPSHOT_BLOCKS` blocks in all.
@@ -497,14 +556,7 @@ unsafe fn snapshot(game: &Game) -> Result<String, String> {
         return Err("Not this build: the vehicle's memory places are known on 1.0.2.1 only.".into());
     }
     // SAFETY: forwarded from this function's contract.
-    let car = unsafe { game.vehicle_ref() }?;
-    // SAFETY: the title's own resolver, called as its vehicle commands call it: a pointer to the two slots.
-    let resolve: unsafe extern "win64" fn(*const [u64; 2]) -> usize =
-        unsafe { std::mem::transmute(game.base + FN_ENTITY_FROM_REF) };
-    let vehicle = unsafe { resolve(&car) };
-    if vehicle < 0x1_0000 {
-        return Err("the vehicle's entity was not found".into());
-    }
+    let vehicle = unsafe { vehicle_entry(game) }?;
     let own = mem::read_vec(vehicle, SNAPSHOT_ENTRY).ok_or("the vehicle's memory could not be read")?;
     let mut chunks: Vec<(String, usize, Vec<u8>)> = vec![("e".into(), vehicle, own)];
     if let Some(id) = mem::read_vec(vehicle + 0x9C, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) {
@@ -633,5 +685,22 @@ mod tests {
         set("world.moon_gravity", true);
         assert!(!due(g, gt, 1000), "given on change only");
         assert!(set("player.god", true).is_none(), "god mode is the parent module's");
+    }
+
+    #[test]
+    fn parts_list_found_as_seen_on_a_ganado() {
+        // The block's words from +0x3C0 after the garage put a hood and a spoiler on (1.0.2.1).
+        let words: [u32; 30] = [
+            0x64, 0x52, 0xf60e_2820, 0xd, 0x30, 7, 0x13a, 0, 0x803a_b1b9, 2, 0x13a, 0x8d69_87ae, 1, 0x13c,
+            0x2a43_7c81, 1, 0x13d, 0x2600_e347, 1, 0x13e, 0xee00_b52c, 1, 0x13f, 0x3cf7_b609, 1, 0x140,
+            0xc656_0bef, 0, 0, 0,
+        ];
+        let block: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let items = find_parts(&block).expect("the list");
+        assert_eq!(items.len(), 7);
+        assert_eq!(items[0], (0x803a_b1b9, 2, 0x13a));
+        assert_eq!(items[4], (0xee00_b52c, 1, 0x13f));
+        assert_eq!(items[6], (0xc656_0bef, 0, 0));
+        assert!(find_parts(&[0u8; 64]).is_none());
     }
 }
