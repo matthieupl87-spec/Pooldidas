@@ -42,17 +42,25 @@ Ce sont les options du lanceur de Leonida (`scripts\play-d3d12.ps1`) :
 
 ## Comment le lancer
 
-1. Installe ce dont Leonida a besoin pour se compiler (voir le [README de Leonida](../README.md) et [d3d12/README.md](../d3d12/README.md)).
-2. Télécharge ce projet (bouton **Code → Download ZIP**, ou `git clone`).
-3. Dans PowerShell, depuis le dossier du projet :
+Il te faut Windows 10 ou 11 (64 bits), un processeur avec AVX2 et une carte graphique Direct3D 12 récente (NVIDIA ou AMD ;
+DLSS demande une NVIDIA RTX).
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\play-d3d12.ps1 -Game "D:\MonJeu" -More @{ LEONIDA_GAME_ACTIONS = '1' }
-   ```
+**À installer une seule fois :**
+1. **[Rust](https://rustup.rs/)** : lance `rustup-init.exe` et garde les choix par défaut.
+2. **Visual Studio 2022 Build Tools** (gratuit, chez Microsoft), en cochant **« Développement Desktop en C++ »**.
 
-   Remplace `D:\MonJeu` par le dossier de **ta** copie, celui qui contient `game_scarlett_master.exe`.
-   `LEONIDA_GAME_ACTIONS = '1'` active les actions du menu F4.
-   Le premier lancement compile le projet et traduit les shaders : ça prend plusieurs minutes, les suivants sont rapides.
+**Ensuite :**
+1. Télécharge ce projet : bouton vert **Code → Download ZIP**, puis décompresse-le dans un chemin court, par exemple `C:\Pooldidas`.
+2. **Carte NVIDIA :** double-clique une fois sur `d3d12\Get-NVIDIA-DLSS.cmd` (fichiers DLSS, environ 70 Mo, chez NVIDIA).
+3. **Windows 10 seulement :** double-clique une fois sur `d3d12\Get-D3D12.cmd`.
+4. Double-clique sur **`Jouer-Pooldidas.cmd`**. La première fois, choisis le dossier de **ta** copie du jeu (celui qui
+   contient `game_scarlett_master.exe`) : il est retenu pour les fois suivantes. Le menu F4 est actif.
+
+Le premier lancement compile le projet et traduit les shaders : ça prend plusieurs minutes, les suivants sont rapides.
+Pour choisir un autre dossier du jeu : `Jouer-Pooldidas.cmd -Changer`. Les options du lanceur de Leonida passent aussi,
+par exemple `Jouer-Pooldidas.cmd -SeriesS`.
+
+`Launcher.bat` (le lanceur de Leonida) marche aussi, mais sans les actions du menu F4.
 
 ## Crédits
 
@@ -67,6 +75,7 @@ Ce sont les options du lanceur de Leonida (`scripts\play-d3d12.ps1`) :
 Comme Leonida Continued, Pooldidas est sous **GNU GPL v3** (fichier [LICENSE](../LICENSE)), sans changement.
 Fichiers modifiés par Pooldead par rapport à Leonida Continued (novembre-décembre 2026), le détail est dans l'historique git :
 `d3d12/apps/leonida/src/` (`game_actions.rs`, `game_actions/effects.rs`, `main.rs`, `run.rs`, `vehicle_spawn.rs`, `warp.rs`)
-et `d3d12/crates/leonida-menu/src/` (`lib.rs`, `tree.rs`, `vehicles.rs`), plus ce fichier.
+et `d3d12/crates/leonida-menu/src/` (`lib.rs`, `tree.rs`, `vehicles.rs`). Ajoutés : ce fichier, `Jouer-Pooldidas.cmd`
+et `scripts/jouer-pooldidas.ps1`.
 
 Pooldidas n'est lié ni à Rockstar Games ni à Take-Two Interactive.
